@@ -1,4 +1,4 @@
-//! # FlashCron
+//! # `FlashCron`
 //!
 //! A lightweight, efficient, and eco-friendly cron daemon written in Rust.
 //!

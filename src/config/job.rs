@@ -1,8 +1,8 @@
 //! Job configuration structures
 
+use super::Warning;
 use crate::error::{Error, Result};
 use cron::Schedule;
-use log::warn;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -52,7 +52,7 @@ pub struct Job {
     #[serde(default = "default_retry_delay")]
     pub retry_delay: u64,
 
-    /// User to run the job as when FlashCron runs as root; defaults to nobody (Linux only)
+    /// User to run the job as when `FlashCron` runs as root; defaults to nobody (Linux only)
     #[serde(default)]
     pub user: Option<String>,
 
@@ -74,7 +74,13 @@ pub struct Job {
 
     /// Parsed cron schedule cached at config load time.
     #[serde(skip, default)]
-    pub(crate) compiled_schedule: Option<Arc<Schedule>>,
+    pub(crate) compiled_schedule: Option<Arc<CompiledSchedule>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct CompiledSchedule {
+    expression: String,
+    schedule: Schedule,
 }
 
 fn default_enabled() -> bool {
@@ -90,28 +96,53 @@ fn default_max_output() -> usize {
 }
 
 impl Job {
+    // A caller may have edited the public expression since the last compilation.
+    fn cached_schedule(&self) -> Option<&Schedule> {
+        self.compiled_schedule
+            .as_ref()
+            .filter(|cached| cached.expression == self.schedule)
+            .map(|cached| &cached.schedule)
+    }
+
+    pub(crate) fn prepare_for_save(&mut self, name: &str) -> Result<()> {
+        if self.cached_schedule().is_none() {
+            self.compile_schedule().map_err(|reason| Error::CronParse {
+                expr: self.schedule.clone(),
+                reason,
+            })?;
+        }
+        self.validate_fields(name, &mut Warning::emit)
+    }
+
     /// Validate the job configuration
+    ///
+    /// # Errors
+    /// Returns an error if the schedule is invalid, the command is empty, or user lookup fails.
     pub fn validate(&self, name: &str) -> Result<()> {
-        // Validate cron expression
+        self.validate_with(name, &mut Warning::emit)
+    }
+
+    pub(super) fn validate_with(&self, name: &str, warn: &mut dyn FnMut(Warning)) -> Result<()> {
         self.ensure_schedule_valid().map_err(|e| Error::CronParse {
             expr: self.schedule.clone(),
             reason: e,
         })?;
 
-        // Validate command is not empty
+        self.validate_fields(name, warn)
+    }
+
+    fn validate_fields(&self, name: &str, warn: &mut dyn FnMut(Warning)) -> Result<()> {
         if self.command.trim().is_empty() {
-            return Err(Error::config(format!("Job '{}' has empty command", name)));
+            return Err(Error::config(format!("Job '{name}' has empty command")));
         }
 
         // Validate working directory exists if specified
         if let Some(dir) = &self.working_dir {
             if !dir.exists() {
-                warn!(
-                    job_name = name,
-                    status = "working directory does not exist",
-                    working_dir = &*dir.display().to_string();
-                    ""
-                );
+                warn(Warning::JobDirectory {
+                    name: name.to_owned(),
+                    path: dir.clone(),
+                });
             }
         }
 
@@ -120,14 +151,12 @@ impl Job {
                 Ok(Some(_)) => {}
                 Ok(None) => {
                     return Err(Error::config(format!(
-                        "Job '{}' references unknown Unix user '{}'",
-                        name, user
+                        "Job '{name}' references unknown Unix user '{user}'"
                     )));
                 }
                 Err(source) => {
                     return Err(Error::config(format!(
-                        "Failed to resolve Unix user '{}' for job '{}': {}",
-                        user, name, source
+                        "Failed to resolve Unix user '{user}' for job '{name}': {source}"
                     )));
                 }
             }
@@ -137,29 +166,37 @@ impl Job {
     }
 
     /// Compile and cache the cron schedule.
+    ///
+    /// # Errors
+    /// Returns an error if the cron expression cannot be parsed.
     pub fn compile_schedule(&mut self) -> std::result::Result<(), String> {
         let schedule = Self::parse_schedule_expression(&self.schedule)?;
-        self.compiled_schedule = Some(Arc::new(schedule));
+        self.compiled_schedule = Some(Arc::new(CompiledSchedule {
+            expression: self.schedule.clone(),
+            schedule,
+        }));
         Ok(())
     }
 
     /// Ensure the schedule expression is valid, using the cached form if present.
+    ///
+    /// # Errors
+    /// Returns an error if the cron expression cannot be parsed.
     pub fn ensure_schedule_valid(&self) -> std::result::Result<(), String> {
-        if self.compiled_schedule.is_some() {
-            Ok(())
-        } else {
-            Self::parse_schedule_expression(&self.schedule).map(|_| ())
-        }
+        self.with_schedule(|_| ())
     }
 
     /// Parse the cron schedule
+    ///
+    /// # Errors
+    /// Returns an error if the cron expression cannot be parsed.
     pub fn parse_schedule(&self) -> std::result::Result<Schedule, String> {
-        self.with_schedule(|schedule| schedule.clone())
+        self.with_schedule(Clone::clone)
     }
 
     fn with_schedule<T>(&self, f: impl FnOnce(&Schedule) -> T) -> std::result::Result<T, String> {
-        if let Some(ref schedule) = self.compiled_schedule {
-            Ok(f(schedule.as_ref()))
+        if let Some(schedule) = self.cached_schedule() {
+            Ok(f(schedule))
         } else {
             let schedule = Self::parse_schedule_expression(&self.schedule)?;
             Ok(f(&schedule))
@@ -170,7 +207,7 @@ impl Job {
         let parts: Vec<&str> = expr.split_whitespace().collect();
 
         let mut expr = if parts.len() == 5 {
-            format!("0 {}", expr)
+            format!("0 {expr}")
         } else {
             expr.to_string()
         };
@@ -250,6 +287,7 @@ impl Job {
     }
 
     /// Get the retry policy
+    #[must_use]
     pub fn retry_policy(&self) -> RetryPolicy {
         RetryPolicy {
             max_attempts: self.retry_count,
@@ -258,6 +296,7 @@ impl Job {
     }
 
     /// Check if job has timeout configured
+    #[must_use]
     pub fn has_timeout(&self) -> bool {
         self.timeout > 0
     }
@@ -297,6 +336,7 @@ pub struct RetryPolicy {
 
 impl RetryPolicy {
     /// Check if retry is enabled
+    #[must_use]
     pub fn is_enabled(&self) -> bool {
         self.max_attempts > 0
     }
@@ -327,10 +367,10 @@ impl std::fmt::Display for JobStatus {
             Self::Pending => write!(f, "pending"),
             Self::Running => write!(f, "running"),
             Self::Success => write!(f, "success"),
-            Self::Failed { error } => write!(f, "failed: {}", error),
+            Self::Failed { error } => write!(f, "failed: {error}"),
             Self::Timeout => write!(f, "timeout"),
             Self::Cancelled => write!(f, "cancelled"),
-            Self::Retrying { attempt } => write!(f, "retrying (attempt {})", attempt),
+            Self::Retrying { attempt } => write!(f, "retrying (attempt {attempt})"),
         }
     }
 }
@@ -411,11 +451,13 @@ impl JobExecution {
     }
 
     /// Get execution duration
+    #[must_use]
     pub fn duration(&self) -> Option<chrono::Duration> {
         self.ended_at.map(|end| end - self.started_at)
     }
 
     /// Check if execution is still running
+    #[must_use]
     pub fn is_running(&self) -> bool {
         matches!(self.status, JobStatus::Running)
     }
@@ -451,7 +493,7 @@ mod tests {
     fn test_empty_command() {
         let job = Job {
             schedule: "* * * * *".to_string(),
-            command: "".to_string(),
+            command: String::new(),
             ..Default::default()
         };
 

@@ -1,31 +1,158 @@
-#[cfg(feature = "dep-manager")]
+use super::{seed_web_job, TestDaemon};
+use flashcron::db::DatabaseManager;
+use flashcron::dep_manager::{PkgStatus, PkgType};
+use flashcron::ipc::{IpcRequest, IpcResponse};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
 #[tokio::test]
 async fn test_package_restore_stays_queryable_and_retries_before_startup_jobs() {
-    let _ipc_guard = super::lock_ipc_tests();
-    use flashcron::db::DatabaseManager;
-    use flashcron::dep_manager::{PkgStatus, PkgType};
-    use flashcron::ipc::{IpcRequest, IpcResponse};
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::process::Stdio;
-    use std::time::Duration;
-
-    struct DaemonGuard(std::process::Child);
-    impl Drop for DaemonGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
+    let _ipc_guard = super::IPC_TEST_LOCK.lock().await;
     let temp_dir = tempfile::tempdir_in("/tmp").unwrap();
     let bin_dir = temp_dir.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
     let count_file = temp_dir.path().join("pip-install-count");
-    let pip = bin_dir.join("pip");
     let index_file = temp_dir.path().join("pip-index");
     let config_error = temp_dir.path().join("pip-config-error");
     let install_args = temp_dir.path().join("pip-install-args");
+    write_fake_pip(
+        &bin_dir,
+        &count_file,
+        &index_file,
+        &config_error,
+        &install_args,
+    );
+    let db_path = temp_dir.path().join("flashcron.db");
+    seed_installed_package(&db_path).await;
+
+    let config_path = temp_dir.path().join("flashcron.toml");
+    let started_marker = temp_dir.path().join("startup-job-ran");
+    let (mut child, port) =
+        start_restore_daemon(temp_dir.path(), &config_path, &db_path, &started_marker).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(500))
+        .build()
+        .unwrap();
+    let restore_url = format!("http://127.0.0.1:{port}/api/pkg/restore");
+    check_initial_failure(
+        &mut child,
+        &client,
+        &restore_url,
+        port,
+        &config_path,
+        &started_marker,
+    )
+    .await;
+    assert_eq!(fs::read_to_string(&count_file).unwrap().trim(), "1");
+    assert!(!fs::read_to_string(&install_args)
+        .unwrap()
+        .lines()
+        .any(|arg| arg == "--index-url"));
+
+    fs::write(&config_error, "").unwrap();
+    retry_with_config_error(&client, &restore_url).await;
+    assert_eq!(fs::read_to_string(&count_file).unwrap().trim(), "1");
+    assert!(!started_marker.exists());
+
+    fs::remove_file(&config_error).unwrap();
+    let mirror = "https://mirror.example/simple";
+    fs::write(&index_file, mirror).unwrap();
+    retry_and_check_dashboard(&client, &restore_url, port).await;
+    for _ in 0..50 {
+        if started_marker.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        started_marker.exists(),
+        "startup job did not run after restore"
+    );
+
+    let ipc_status =
+        flashcron::ipc::send_request_with_config(&config_path, &IpcRequest::PackageRestoreStatus)
+            .await
+            .unwrap();
+    assert!(matches!(
+        ipc_status,
+        IpcResponse::PackageRestoreStatus(status)
+            if status.phase == flashcron::ipc::PackageRestorePhase::Ready
+    ));
+
+    check_packages_and_mirror(
+        &client,
+        port,
+        &count_file,
+        &install_args,
+        mirror,
+        &index_file,
+    )
+    .await;
+    let stop = flashcron::ipc::send_request_with_config(&config_path, &IpcRequest::Stop)
+        .await
+        .unwrap();
+    assert!(matches!(stop, IpcResponse::Stopped));
+    assert!(child.0.wait().unwrap().success());
+}
+
+async fn start_restore_daemon(
+    root: &Path,
+    config_path: &Path,
+    db_path: &Path,
+    started_marker: &Path,
+) -> (TestDaemon, u16) {
+    let bin_dir = root.join("bin");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    fs::write(
+        config_path,
+        format!(
+            "[settings]\nsql_file = {}\napi_host = \"127.0.0.1\"\napi_port = {port}\napi_token = \"test-token\"\n", toml::Value::try_from(db_path).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    seed_web_job(
+        db_path,
+        "startup",
+        serde_json::json!({
+            "schedule": "0 0 1 1 *",
+            "command": format!("touch '{}'", started_marker.display()),
+            "run_on_startup": true
+        }),
+    )
+    .await;
+
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let test_path = format!("{}:{}", bin_dir.display(), old_path.to_string_lossy());
+    let child = std::process::Command::new(assert_cmd::cargo::cargo_bin("flashcron"))
+        .arg("--config")
+        .arg(config_path)
+        .arg("run")
+        .env("PATH", test_path)
+        .env("VIRTUAL_ENV", root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    (TestDaemon(child), port)
+}
+
+fn write_fake_pip(
+    bin_dir: &Path,
+    count_file: &Path,
+    index_file: &Path,
+    config_error: &Path,
+    install_args: &Path,
+) {
+    let pip = bin_dir.join("pip");
     fs::write(
         &pip,
         format!(
@@ -67,8 +194,9 @@ exit 0
     )
     .unwrap();
     fs::set_permissions(&pip, fs::Permissions::from_mode(0o755)).unwrap();
+}
 
-    let db_path = temp_dir.path().join("flashcron.db");
+async fn seed_installed_package(db_path: &Path) {
     let db = DatabaseManager::init(db_path.to_str().unwrap())
         .await
         .unwrap();
@@ -109,55 +237,16 @@ exit 0
     )
     .await
     .unwrap();
-    drop(db);
+}
 
-    let config_path = temp_dir.path().join("flashcron.toml");
-    let started_marker = temp_dir.path().join("startup-job-ran");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    fs::write(
-        &config_path,
-        format!(
-            "[settings]\nsql_file = {:?}\napi_host = \"127.0.0.1\"\napi_port = {}\napi_token = \"test-token\"\n",
-            db_path,
-            port,
-        ),
-    )
-    .unwrap();
-
-    seed_web_job(
-        &db_path,
-        "startup",
-        serde_json::json!({
-            "schedule": "0 0 1 1 *",
-            "command": format!("touch '{}'", started_marker.display()),
-            "run_on_startup": true
-        }),
-    )
-    .await;
-
-    let old_path = std::env::var_os("PATH").unwrap_or_default();
-    let test_path = format!("{}:{}", bin_dir.display(), old_path.to_string_lossy());
-    let child = std::process::Command::new(assert_cmd::cargo::cargo_bin("flashcron"))
-        .arg("--config")
-        .arg(&config_path)
-        .arg("run")
-        .env("PATH", test_path)
-        .env("VIRTUAL_ENV", temp_dir.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut child = DaemonGuard(child);
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_millis(500))
-        .build()
-        .unwrap();
-    let restore_url = format!("http://127.0.0.1:{port}/api/pkg/restore");
+async fn check_initial_failure(
+    child: &mut TestDaemon,
+    client: &reqwest::Client,
+    restore_url: &str,
+    port: u16,
+    config_path: &Path,
+    started_marker: &Path,
+) {
     let mut failed_status = None;
     let mut saw_restoring = false;
 
@@ -165,7 +254,7 @@ exit 0
         if let Some(status) = child.0.try_wait().unwrap() {
             panic!("daemon exited before restore status was available: {status}");
         }
-        if let Ok(response) = client.get(&restore_url).send().await {
+        if let Ok(response) = client.get(restore_url).send().await {
             if let Ok(status) = response
                 .json::<flashcron::ipc::PackageRestoreSnapshot>()
                 .await
@@ -184,7 +273,7 @@ exit 0
     assert!(saw_restoring, "restore progress was not observable");
     let ipc_status = tokio::time::timeout(
         Duration::from_secs(1),
-        flashcron::ipc::send_request_with_config(&config_path, &IpcRequest::PackageRestoreStatus),
+        flashcron::ipc::send_request_with_config(config_path, &IpcRequest::PackageRestoreStatus),
     )
     .await
     .expect("IPC restore status request timed out")
@@ -221,16 +310,11 @@ exit 0
         .await
         .unwrap();
     assert_eq!(jobs.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+}
 
-    assert_eq!(fs::read_to_string(&count_file).unwrap().trim(), "1");
-    assert!(!fs::read_to_string(&install_args)
-        .unwrap()
-        .lines()
-        .any(|arg| arg == "--index-url"));
-
-    fs::write(&config_error, "").unwrap();
+async fn retry_with_config_error(client: &reqwest::Client, restore_url: &str) {
     let retry = client
-        .post(&restore_url)
+        .post(restore_url)
         .header("Runtime-Id", "test-token")
         .send()
         .await
@@ -239,7 +323,7 @@ exit 0
     let mut config_read_failed = false;
     for _ in 0..30 {
         let status = client
-            .get(&restore_url)
+            .get(restore_url)
             .send()
             .await
             .unwrap()
@@ -254,14 +338,11 @@ exit 0
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(config_read_failed, "config read error did not fail restore");
-    assert_eq!(fs::read_to_string(&count_file).unwrap().trim(), "1");
-    assert!(!started_marker.exists());
+}
 
-    fs::remove_file(&config_error).unwrap();
-    let mirror = "https://mirror.example/simple";
-    fs::write(&index_file, mirror).unwrap();
+async fn retry_and_check_dashboard(client: &reqwest::Client, restore_url: &str, port: u16) {
     let retry = client
-        .post(&restore_url)
+        .post(restore_url)
         .header("Runtime-Id", "test-token")
         .send()
         .await
@@ -270,7 +351,7 @@ exit 0
 
     let mut ready_status = None;
     for _ in 0..30 {
-        if let Ok(response) = client.get(&restore_url).send().await {
+        if let Ok(response) = client.get(restore_url).send().await {
             if let Ok(status) = response
                 .json::<flashcron::ipc::PackageRestoreSnapshot>()
                 .await
@@ -305,28 +386,16 @@ exit 0
     let packages_nav = dashboard[packages_nav_start..].split('>').next().unwrap();
     assert!(packages_nav.contains("rounded"));
     assert!(!packages_nav.contains("hidden"));
+}
 
-    for _ in 0..50 {
-        if started_marker.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        started_marker.exists(),
-        "startup job did not run after restore"
-    );
-
-    let ipc_status =
-        flashcron::ipc::send_request_with_config(&config_path, &IpcRequest::PackageRestoreStatus)
-            .await
-            .unwrap();
-    assert!(matches!(
-        ipc_status,
-        IpcResponse::PackageRestoreStatus(status)
-            if status.phase == flashcron::ipc::PackageRestorePhase::Ready
-    ));
-
+async fn check_packages_and_mirror(
+    client: &reqwest::Client,
+    port: u16,
+    count_file: &Path,
+    install_args: &Path,
+    mirror: &str,
+    index_file: &Path,
+) {
     let packages = client
         .get(format!("http://127.0.0.1:{port}/api/pkg"))
         .header("Runtime-Id", "test-token")
@@ -338,8 +407,8 @@ exit 0
         .unwrap();
     assert_eq!(packages[0].status, PkgStatus::Installed);
 
-    assert_eq!(fs::read_to_string(&count_file).unwrap().trim(), "2");
-    let args = fs::read_to_string(&install_args).unwrap();
+    assert_eq!(fs::read_to_string(count_file).unwrap().trim(), "2");
+    let args = fs::read_to_string(install_args).unwrap();
     let args: Vec<_> = args.lines().collect();
     assert!(args.windows(2).any(|pair| pair == ["--index-url", mirror]));
 
@@ -352,15 +421,5 @@ exit 0
         .await
         .unwrap();
     assert_eq!(saved.status(), reqwest::StatusCode::NO_CONTENT);
-    assert_eq!(
-        fs::read_to_string(&index_file).unwrap().trim(),
-        saved_mirror
-    );
-
-    let stop = flashcron::ipc::send_request_with_config(&config_path, &IpcRequest::Stop)
-        .await
-        .unwrap();
-    assert!(matches!(stop, IpcResponse::Stopped));
-    assert!(child.0.wait().unwrap().success());
+    assert_eq!(fs::read_to_string(index_file).unwrap().trim(), saved_mirror);
 }
-use super::seed_web_job;

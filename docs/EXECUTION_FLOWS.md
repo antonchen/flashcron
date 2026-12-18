@@ -4,14 +4,16 @@
 
 ## 启动与守护进程
 
+`src/cmd/daemon.rs` 中的 `run_daemon` 负责启动守护进程。`Runtime::initialize` 接收命令入口加载的配置，初始化数据库和恢复状态。`run_supervisor` 调用 `Runtime::start_services` 绑定套接字并启动辅助服务。调度器退出后，监督进程取消仍在运行的启动恢复任务，再调用 `Services::shutdown` 停止辅助服务并清理套接字。
+
 当前 `flashcron run` 在前台运行；`flashcron run --daemon` 会派生脱离终端的子进程。core 监督进程加载并校验 TOML jobs；Web 监督进程读取 TOML settings，忽略 `[jobs.*]` 并记录警告，再从 SQLite `jobs` 表加载、编译并校验任务。Web 数据库不可用时启动失败，不回退运行 TOML jobs。之后绑定 IPC socket、启动 IPC/HTTP/配置 watcher/信号任务并运行 scheduler。关闭时请求 scheduler 停止，等待正在执行的任务至 `shutdown_timeout`，随后停止辅助服务并删除 socket 文件。
 
 启用 `dep-manager` 时，监督进程先绑定 IPC 并启动 HTTP 服务任务，再在后台恢复完整依赖清单。Scheduler 等待恢复成功后才执行启动任务和定时任务，期间仍处理状态查询、配置重载与停止消息。恢复失败后继续暂停调度，可通过 HTTP 重试；详见“依赖管理与容器恢复”。
 
 ## 配置加载与热重载
 
-1. CLI 解析配置路径；`FLASHCRON_CONFIG` 可提供默认路径。
-2. core 配置模块读取 TOML jobs，预编译 cron 并校验；Web 模式读取 settings，忽略 TOML jobs 并记录警告，任务从 SQLite 加载并校验。
+1. CLI 解析配置路径（可由 `FLASHCRON_CONFIG` 指定），在每个进程内加载一次启动配置。日志初始化借用其中的设置，加载失败时使用默认日志设置。需要配置的命令仍会收到原始错误和加载期间产生的告警，IPC 控制命令可以继续连接守护进程。
+2. core 读取 TOML 任务，预编译并校验 Cron 表达式。Web 读取全局设置，忽略 TOML 任务并记录警告。守护进程与 `list`、`schedule` 共用 `load_stored_jobs` 读取、编译并校验 SQLite 任务。查询命令在数据库文件不存在时返回空任务集，`validate` 只检查 TOML 设置。
 3. Scheduler 根据启用任务和有效时区计算下一次运行时间并建立触发队列。Web 的任务新增/编辑与删除通过 scheduler 消息串行处理，在 SQLite 提交成功后更新内存和队列；正在执行的任务继续使用已派发定义。
 4. 文件 watcher 监视配置文件所在目录，并按目标文件名过滤事件。
 5. 配置变更后重新读取和校验；core 重载 TOML jobs，Web 重载全局 settings 并保留 SQLite jobs。成功时更新 executor 默认值、重建触发队列并保留同名任务的进程内运行统计和状态。core 移除已删除任务的等待项，已开始的执行自然结束。新的并发上限立即用于派发：增大上限会推进等待队列，降低上限会等待已有执行释放名额。失败时记录错误，继续使用旧配置。
@@ -56,13 +58,15 @@ Linux 超时处理向启动时保存的进程组 ID 发送 SIGKILL，再回收�
 
 ### IPC
 
-1. 守护进程在固定路径 `/tmp/flashcron.sock` 上监听。
+1. 守护进程在固定路径 `/tmp/flashcron.sock` 上监听。CLI 和后台启动就绪探测都通过 `ipc::send_request` 连接该地址，配置文件路径不参与地址选择。
 2. 客户端将 `Status`、`PackageRestoreStatus`、`Trigger`、`Stop`、`HistoryList` 或 `HistoryGet` 编码为单行 JSON 并连接 socket；`PackageRestoreStatus` 当前是协议请求，没有独立 CLI 子命令。
 3. Server 读取 JSON，调用 scheduler 或数据库，编码单行 JSON 响应。
 
 IPC 是本机进程间的传输通道；请求/响应则构成简单的 RPC 式控制协议。当前 socket 的多用户隔离不在容器产品范围内。请求字节上限和读取超时尚未实现，也不是已确认的产品要求。
 
 ### HTTP
+
+保存任务时，HTTP 处理函数先检查输入，再检查数据库是否可用。调度器接收任务后，仅在表达式原文与缓存一致时复用编译结果。工作目录和 Unix 用户可能在排队期间发生变化，调度器在写库前重新检查。
 
 启用 `web` 时，Axum 提供 dashboard、健康检查、scheduler 状态、任务列表/新增/编辑/删除、脚本列表/读取/写入/删除、历史和触发 API。删除任务会拒绝仍在运行的任务，并事务删除任务定义和历史；Dashboard 的成功/失败计数从 SQLite 当前保留的执行历史汇总，CLI 与 scheduler 状态中的计数仅覆盖当前进程，重启后归零。任务条目只提供最近一次运行状态。删除脚本只删除 `settings.script_dir` 中对应文件，不扫描任务引用。脚本新建/编辑后权限为 `0755`；选择脚本仅把 shell-quoted 路径填入普通 command。任务定义及脚本内容读取、所有写入操作需要 API token。启用 `dep-manager` 时，Dashboard 提供独立的依赖管理页面，并注册依赖清单查询、添加和删除 API，以及 `GET/POST /api/pkg/restore` 恢复查询和重试接口。添加依赖会先写入 SQLite，再在后台启动同步。
 
@@ -133,7 +137,7 @@ sequenceDiagram
 - 恢复输出保存在内存中，失败后保留，重试开始或恢复成功时清空，不写入数据库。查询将字节按有损 UTF-8 转为字符串，并按读取观察顺序合并 stdout/stderr。两个独立管道无法给出进程级精确全局写入顺序。
 - 不设置依赖恢复超时。HTTP/IPC 应可持续查询状态；停止行为仍遵循 daemon 的关闭流程。
 
-APT 与 PIP 分组并发恢复，同组使用批量安装命令。数据库初始化失败时恢复状态为 Failed；HTTP 重试会尝试重新打开数据库。恢复输出没有按命令分段，也不保留成功后的输出历史。
+APT 与 PIP 分组并发恢复，同组使用批量安装命令。Web 数据库初始化失败时，守护进程在绑定套接字前退出。启动后，`restore_packages` 读取依赖清单或执行安装失败时，恢复状态变为 `Failed`（恢复失败），用户可以通过 HTTP 重试。恢复输出按读取顺序合并，恢复成功后清空。
 
 ## 日志、超时与关闭
 

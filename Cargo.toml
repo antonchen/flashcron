@@ -1,6 +1,6 @@
 [package]
 name = "flashcron"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.89.0"
 authors = ["Alfredo Baratta <alfredobaratta@outlook.com>", "Anton Chen <contact@antonchen.com>"]
@@ -21,13 +21,13 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "si
 clap = { version = "4.6.7", features = ["derive", "env"] }
 
 # Configuration
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.1"
 
 # Logging
 log = { version = "0.4.35", features = ["kv", "serde", "kv_unstable"] }
 fern = "0.7.1"
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 
 # Cron parsing
 cron = "0.17.0"
@@ -85,6 +85,15 @@ harness = false
 [[bench]]
 name = "database_bench"
 harness = false
+
+[lints.clippy]
+uninlined_format_args = "warn"
+items_after_statements = "warn"
+doc_markdown = "warn"
+format_push_string = "warn"
+await_holding_lock = "warn"
+must_use_candidate = "warn"
+wildcard_imports = "warn"
 
 [profile.release]
 lto = true

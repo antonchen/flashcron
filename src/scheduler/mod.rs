@@ -1,6 +1,8 @@
 //! Scheduler module - the core scheduling engine
 
 mod engine;
+mod failure_hook;
+
 mod state;
 
 pub use engine::{Scheduler, SchedulerHandle};
@@ -94,6 +96,7 @@ pub struct JobTrigger {
 
 impl JobTrigger {
     /// Create a new job trigger
+    #[must_use]
     pub fn new(job_name: String, scheduled_at: DateTime<Utc>) -> Self {
         Self {
             job_name,
@@ -102,6 +105,7 @@ impl JobTrigger {
     }
 
     /// Get milliseconds until this trigger is due
+    #[must_use]
     pub fn ms_until_due(&self) -> i64 {
         let now = Utc::now();
         (self.scheduled_at - now).num_milliseconds().max(0)

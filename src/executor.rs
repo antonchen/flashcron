@@ -3,10 +3,11 @@
 use crate::config::Job;
 use crate::error::{Error, Result};
 use log::{debug, warn};
+use nix::unistd::Uid;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::RwLock;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{timeout, Duration};
@@ -32,6 +33,7 @@ pub struct JobExecutor {
 
 impl JobExecutor {
     /// Create a new job executor
+    #[must_use]
     pub fn new(shell: String, shell_args: Vec<String>, working_dir: Option<PathBuf>) -> Self {
         Self {
             shell: RwLock::new(shell),
@@ -41,6 +43,9 @@ impl JobExecutor {
     }
 
     /// Update default execution settings.
+    ///
+    /// # Panics
+    /// Panics if a previous writer poisoned a defaults lock.
     pub fn update_defaults(
         &self,
         shell: String,
@@ -53,10 +58,25 @@ impl JobExecutor {
     }
 
     /// Execute a job
+    ///
+    /// # Errors
+    /// Returns an error if the child cannot be started or awaited, or the job times out.
+    ///
+    /// # Panics
+    /// Panics if a required defaults lock is poisoned or the spawned child lacks
+    /// a pipe requested for stdout or stderr.
     pub async fn execute(&self, job_name: &str, job: &Job) -> Result<ExecutionResult> {
         self.execute_with_live_output(job_name, job, None).await
     }
 
+    /// Execute a job and optionally stream its output.
+    ///
+    /// # Errors
+    /// Returns an error if the child cannot be started or awaited, or the job times out.
+    ///
+    /// # Panics
+    /// Panics if a required defaults lock is poisoned or the spawned child lacks
+    /// a pipe requested for stdout or stderr.
     pub async fn execute_with_live_output(
         &self,
         job_name: &str,
@@ -88,9 +108,8 @@ impl JobExecutor {
             cmd.current_dir(dir);
         }
 
-        use nix::unistd::Uid;
         if Uid::current().is_root() && job.user.as_deref() != Some("root") {
-            self.configure_unix_user(&mut cmd, job_name, job.user.as_deref().unwrap_or("nobody"))?;
+            Self::configure_unix_user(&mut cmd, job_name, job.user.as_deref().unwrap_or("nobody"))?;
         }
 
         // Set environment variables
@@ -114,44 +133,12 @@ impl JobExecutor {
         // wait() clears the child ID before descendants necessarily close the pipes.
         let process_group = child.id();
 
-        // Get handles to stdout/stderr
-        let mut stdout_handle = child.stdout.take().expect("stdout was piped");
-        let mut stderr_handle = child.stderr.take().expect("stderr was piped");
-
-        // Read output with size limit - merge stdout/stderr in arrival order
+        let stdout = child.stdout.take().expect("stdout was piped");
+        let stderr = child.stderr.take().expect("stderr was piped");
         let max_output = job.max_output_size;
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
-        let stdout_task = tokio::spawn({
-            let tx = tx.clone();
-            async move {
-                let mut buf = vec![0u8; 8192];
-                loop {
-                    match stdout_handle.read(&mut buf).await {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if tx.send(buf[..n].to_vec()).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-        });
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = vec![0u8; 8192];
-            loop {
-                match stderr_handle.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if tx.send(buf[..n].to_vec()).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
+        let (tx, mut rx) = mpsc::channel(32);
+        let stdout_task = tokio::spawn(forward_output(stdout, tx.clone()));
+        let stderr_task = tokio::spawn(forward_output(stderr, tx));
 
         let read_output = async move {
             let mut output = Vec::with_capacity(4096.min(max_output));
@@ -174,50 +161,37 @@ impl JobExecutor {
             String::from_utf8_lossy(&output).into_owned()
         };
 
-        // Wait for completion with optional timeout
-        if job.has_timeout() {
-            let duration = Duration::from_secs(job.timeout);
-            match timeout(duration, async {
-                let (status, output) = tokio::join!(child.wait(), read_output);
-                (status, output)
-            })
-            .await
-            {
-                Ok((status, output)) => {
-                    let exit_code = status
-                        .map_err(|e| Error::JobSpawn {
-                            job_name: job_name.to_string(),
-                            source: e,
-                        })?
-                        .code()
-                        .unwrap_or(-1);
-                    Ok(ExecutionResult { exit_code, output })
-                }
-                Err(_) => {
-                    if let Some(pid) = process_group {
-                        use nix::sys::signal::{killpg, Signal};
-                        use nix::unistd::Pid;
+        // Descendants can keep the pipes open after the shell exits.
+        let completion = async { tokio::join!(child.wait(), read_output) };
+        let (status, output) = if job.has_timeout() {
+            let Ok(result) = timeout(Duration::from_secs(job.timeout), completion).await else {
+                if let Some(pid) = process_group {
+                    use nix::sys::signal::{killpg, Signal};
+                    use nix::unistd::Pid;
 
-                        if let Err(error) = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL) {
-                            warn!(job_name = job_name, status = "failed to kill job process group", error = &*error.to_string(); "");
-                        }
+                    // Linux returned this positive pid_t when spawning the group leader.
+                    if let Err(error) = killpg(Pid::from_raw(pid.cast_signed()), Signal::SIGKILL) {
+                        warn!(job_name = job_name, status = "failed to kill job process group", error = &*error.to_string(); "");
                     }
-                    if let Err(error) = child.wait().await {
-                        warn!(job_name = job_name, status = "failed to reap timed out job", error = &*error.to_string(); "");
-                    }
-                    warn!(job_name = job_name, status = "job timed out", timeout = job.timeout; "");
-                    Err(Error::job_timeout(job_name, job.timeout))
                 }
-            }
+                if let Err(error) = child.wait().await {
+                    warn!(job_name = job_name, status = "failed to reap timed out job", error = &*error.to_string(); "");
+                }
+                warn!(job_name = job_name, status = "job timed out", timeout = job.timeout; "");
+                return Err(Error::job_timeout(job_name, job.timeout));
+            };
+            result
         } else {
-            let (status, output) = tokio::join!(child.wait(), read_output);
-            let status = status.map_err(|e| Error::JobSpawn {
-                job_name: job_name.to_string(),
-                source: e,
-            })?;
-            let exit_code = status.code().unwrap_or(-1);
-            Ok(ExecutionResult { exit_code, output })
-        }
+            completion.await
+        };
+        let status = status.map_err(|source| Error::JobSpawn {
+            job_name: job_name.to_owned(),
+            source,
+        })?;
+        Ok(ExecutionResult {
+            exit_code: status.code().unwrap_or(-1),
+            output,
+        })
     }
 
     /// Get shell and args for a job
@@ -240,12 +214,7 @@ impl JobExecutor {
             .or_else(|| self.working_dir.read().unwrap().clone())
     }
 
-    fn configure_unix_user(
-        &self,
-        cmd: &mut Command,
-        job_name: &str,
-        user_name: &str,
-    ) -> Result<()> {
+    fn configure_unix_user(cmd: &mut Command, job_name: &str, user_name: &str) -> Result<()> {
         use nix::unistd::User;
         use std::io::{Error as IoError, ErrorKind};
         use std::os::unix::process::CommandExt;
@@ -259,7 +228,7 @@ impl JobExecutor {
                 job_name: job_name.to_string(),
                 source: IoError::new(
                     ErrorKind::NotFound,
-                    format!("Unix user '{}' not found", user_name),
+                    format!("Unix user '{user_name}' not found"),
                 ),
             })?;
 
@@ -268,6 +237,15 @@ impl JobExecutor {
         std_cmd.uid(user.uid.as_raw());
 
         Ok(())
+    }
+}
+
+async fn forward_output(mut pipe: impl AsyncRead + Unpin, tx: mpsc::Sender<Vec<u8>>) {
+    let mut buf = vec![0; 8192];
+    while let Ok(n) = pipe.read(&mut buf).await {
+        if n == 0 || tx.send(buf[..n].to_vec()).await.is_err() {
+            break;
+        }
     }
 }
 

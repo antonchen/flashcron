@@ -1,27 +1,30 @@
-use super::*;
+use super::ApiState;
+use crate::db::DatabaseManager;
+use crate::ipc::{PackageRestorePhase, PackageRestoreStatus};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    Json,
+};
 
-#[cfg(feature = "dep-manager")]
 #[derive(serde::Deserialize)]
 pub(super) struct AddPackageRequest {
     pkg_type: String,
     packages: Vec<PackageSpec>,
 }
 
-#[cfg(feature = "dep-manager")]
 #[derive(serde::Deserialize)]
 pub(super) struct PackageSpec {
     name: String,
     target: Option<String>,
 }
 
-#[cfg(feature = "dep-manager")]
 #[derive(serde::Deserialize)]
 pub(super) struct SetPackageSourceRequest {
     kind: String,
     value: String,
 }
 
-#[cfg(feature = "dep-manager")]
 pub(super) async fn get_package_sources(
 ) -> Result<Json<crate::dep_manager::PackageSources>, StatusCode> {
     crate::dep_manager::package_sources()
@@ -33,7 +36,6 @@ pub(super) async fn get_package_sources(
         })
 }
 
-#[cfg(feature = "dep-manager")]
 pub(super) async fn set_package_source(
     axum::extract::Json(payload): axum::extract::Json<SetPackageSourceRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
@@ -55,7 +57,6 @@ pub(super) async fn set_package_source(
         })
 }
 
-#[cfg(feature = "dep-manager")]
 pub(super) async fn list_packages(
     State(state): State<ApiState>,
 ) -> Result<Json<Vec<crate::dep_manager::ManagedPackage>>, axum::http::StatusCode> {
@@ -73,7 +74,6 @@ pub(super) async fn list_packages(
     }
 }
 
-#[cfg(feature = "dep-manager")]
 pub(super) async fn add_package(
     State(state): State<ApiState>,
     axum::extract::Json(payload): axum::extract::Json<AddPackageRequest>,
@@ -156,7 +156,6 @@ pub(super) async fn add_package(
     }
 }
 
-#[cfg(feature = "dep-manager")]
 pub(super) async fn delete_package(
     State(state): State<ApiState>,
     Path(id): Path<i64>,
@@ -164,7 +163,6 @@ pub(super) async fn delete_package(
     delete_packages(State(state), Json(vec![id])).await
 }
 
-#[cfg(feature = "dep-manager")]
 pub(super) async fn delete_packages(
     State(state): State<ApiState>,
     Json(ids): Json<Vec<i64>>,
@@ -180,7 +178,7 @@ pub(super) async fn delete_packages(
     let db = state.package_db.read().await.clone();
     if let Some(ref db) = db {
         match db.delete_packages(ids).await {
-            Ok(_) => Ok(StatusCode::NO_CONTENT),
+            Ok(()) => Ok(StatusCode::NO_CONTENT),
             Err(e) => {
                 log::error!(status = "db delete_package failed", error = &*e.to_string(); "");
                 Err(StatusCode::INTERNAL_SERVER_ERROR)
@@ -191,7 +189,6 @@ pub(super) async fn delete_packages(
     }
 }
 
-#[cfg(feature = "dep-manager")]
 pub(super) async fn get_restore_status(
     State(state): State<ApiState>,
 ) -> Json<crate::ipc::PackageRestoreSnapshot> {
@@ -199,7 +196,6 @@ pub(super) async fn get_restore_status(
     Json(status)
 }
 
-#[cfg(feature = "dep-manager")]
 pub(super) async fn retry_package_restore(
     State(state): State<ApiState>,
 ) -> Result<StatusCode, StatusCode> {

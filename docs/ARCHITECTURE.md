@@ -35,7 +35,7 @@ flowchart LR
     Web --> Pkg
 ```
 
-进程监督入口在 `src/cmd/daemon.rs`。它加载配置、按 feature 初始化数据库和服务、启动调度器，并处理关闭和配置文件热加载。`src/cmd/cli.rs` 实现配置验证、任务查询和 IPC 命令；`commands.rs` 保留命令入口 facade。调度器通过内部 Tokio channel 接收触发、状态查询、重载和停止消息；外部 CLI 使用 Unix socket 上的 JSON 请求控制运行中的进程。启用 `web` 时，Axum HTTP 服务提供 Dashboard 和 API。
+`src/main.rs` 读取配置并用其中的设置初始化日志。`src/cmd/daemon.rs` 接收加载结果，按功能组合初始化数据库和服务，启动调度器，并处理关闭和配置热重载。`src/cmd/cli.rs` 实现配置验证、任务查询和 IPC 命令。Web 版的守护进程和查询命令共用 `src/cmd/commands.rs` 中的数据库任务加载逻辑。调度器通过内部 Tokio channel 接收触发、状态查询、重载和停止消息；外部 CLI 使用 Unix socket 上的 JSON 请求控制运行中的进程。启用 `web` 时，Axum HTTP 服务提供 Dashboard 和 API。
 
 调度器使用 `BinaryHeap` 按下一次触发时间排序，并通过 Tokio 消息通道接收控制和执行完成通知。任务进程由异步 executor 创建；HTTP handler 和 scheduler 之间通过 `SchedulerHandle` 交互，不直接修改调度循环内部状态。
 
@@ -47,17 +47,17 @@ flowchart LR
 | `src/cmd/args.rs` | 命令和参数定义 |
 | `src/cmd/daemon.rs` | 守护进程监督、IPC server、热加载和关闭 |
 | `src/cmd/cli.rs` | 配置验证、任务查询及 IPC 客户端命令 |
-| `src/cmd/commands.rs` | CLI 与 daemon 实现的 facade |
+| `src/cmd/commands.rs` | 命令入口与 Web 数据库任务加载 |
 | `src/cmd/state.rs` | 配置路径解析 |
-| `src/cmd/logging.rs` | 日志初始化 |
+| `src/cmd/logging.rs` | 根据命令行选项和已加载的设置初始化日志 |
 | `src/config/` | TOML 配置、任务定义、校验、cron 表达式预编译和执行记录类型 |
-| `src/scheduler/` | 引擎、状态、消息协议和独立调度器测试 |
+| `src/scheduler/` | `engine.rs` 持有调度状态、运行主循环并分发消息。`lifecycle.rs` 管理启动与停止，`dispatch.rs` 派发任务并处理执行结果，`reload.rs` 更新任务定义与队列，`failure_hook.rs` 运行失败钩子。 |
 | `src/executor.rs` | shell 子进程创建、环境和工作目录设置、输出捕获、超时处理 |
 | `src/ipc.rs` | Unix socket 路径、JSON 协议类型和客户端请求 |
-| `src/db/` | SQLite schema 与持久化；`packages.rs` 单独管理可选依赖清单 |
+| `src/db/` | `schema.rs` 创建表和索引。`history.rs`、`jobs.rs` 和 `packages.rs` 共用同一连接，分别管理执行历史、任务定义和依赖清单。 |
 | `src/web/` | HTTP 入口与鉴权；jobs、scripts、history、packages handler 按资源拆分 |
 | `src/web/index.html` | 内嵌 Dashboard 前端 |
-| `src/dep_manager.rs` | APT/PIP 依赖同步、软件源配置和数据库状态更新 |
+| `src/dep_manager/` | `mod.rs` 协调恢复并记录安装结果，`apt.rs` 和 `pip.rs` 管理各自的软件源与安装命令，`process.rs` 收集输出，`validation.rs` 校验输入。 |
 | `build.rs` | 构建时压缩内嵌 Dashboard HTML |
 | `tests/` | CLI、IPC 生命周期、任务执行和集成行为测试 |
 | `benches/` | 调度器和 cron 解析基准 |

@@ -1,4 +1,4 @@
-//! FlashCron - A lightweight, efficient cron daemon
+//! `FlashCron` - A lightweight, efficient cron daemon
 //!
 //! Usage:
 //!   flashcron run -c config.toml    # Start in foreground
@@ -21,37 +21,43 @@ use crate::cmd::args::{Cli, Commands};
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let default_config_path = cmd::state::resolve_config_path(cli.config.clone());
-    let explicit_config_path = cmd::state::resolve_explicit_config_path(cli.config.clone());
 
-    // Initialize logging
-    cmd::logging::init_logging(&cli, &default_config_path)?;
+    let (loaded, emit_warnings) = flashcron::Config::load_for_cli(&default_config_path);
+    match &loaded {
+        Ok(config) => cmd::logging::init_logging(&cli, &config.settings)?,
+        Err(_) => cmd::logging::init_logging(&cli, &flashcron::config::Settings::default())?,
+    }
 
-    let log_level = cli.log_level.clone();
-    let json = cli.json;
-    let command = cli.command;
-
-    let result = match command {
+    // Only commands that consume configuration report its diagnostics.
+    let take_config = move || {
+        emit_warnings();
+        loaded
+    };
+    let result = match cli.command {
         Commands::Run { daemon } => {
-            cmd::commands::run_daemon(default_config_path, daemon, log_level, json).await
+            cmd::commands::run_daemon(
+                default_config_path,
+                daemon,
+                cli.log_level.as_deref(),
+                cli.json,
+                take_config,
+            )
+            .await
         }
-        Commands::Validate => cmd::commands::validate_config(default_config_path),
+        Commands::Validate => cmd::commands::validate_config(&default_config_path, take_config),
         Commands::List { enabled, format } => {
-            cmd::commands::list_jobs(default_config_path, enabled, &format).await
+            cmd::commands::list_jobs(take_config(), enabled, &format).await
         }
-        Commands::Trigger { job_name } => {
-            cmd::commands::trigger_job(explicit_config_path, &job_name).await
-        }
-        Commands::Stop => cmd::commands::stop_daemon(explicit_config_path).await,
-        Commands::Init { output, force } => cmd::commands::init_config(output, force),
-        Commands::Status => cmd::commands::show_status(explicit_config_path).await,
-        Commands::Schedule { count } => {
-            cmd::commands::show_schedule(default_config_path, count).await
-        }
+        Commands::Trigger { job_name } => cmd::commands::trigger_job(&job_name).await,
+        Commands::Stop => cmd::commands::stop_daemon().await,
+        Commands::Init { output, force } => cmd::commands::init_config(&output, force),
+        Commands::Status => cmd::commands::show_status().await,
+        Commands::Schedule { count } => cmd::commands::show_schedule(take_config(), count).await,
         Commands::History {
             job_name,
             limit,
             id,
-        } => cmd::commands::show_history(explicit_config_path, job_name, limit, id).await,
+        } => cmd::commands::show_history(job_name, limit, id).await,
     };
 
     if let Err(e) = result {

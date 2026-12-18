@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-18
+
+### Changed
+- Load CLI configuration once and reuse validated settings for logging and commands.
+- Display paths without debug escapes and quote the command printed by `flashcron init` for shell use.
+- Separate scheduler dispatch, reload and shutdown logic, and organize dependency restoration and SQLite operations by responsibility.
+- Report skipped triggers and Telegram API rejection details in the example failure hook.
+
+### Fixed
+- Create the `[settings]` table when saving a generated API token to an empty configuration file.
+
+### Security
+- Update `serde_json` to 1.0.157 and `url` to 2.5.9 to address RustSec advisories. Replace yanked Serde and `pin-project-lite` versions.
+
 ## [1.1.0] - 2026-11-21
 
 ### Added
@@ -107,6 +121,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Aggressive release optimizations (LTO, strip)
 - Tiny binary size (~3 MB stripped)
 
+[1.2.0]: https://github.com/antonchen/flashcron/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/antonchen/flashcron/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/antonchen/flashcron/compare/v0.2.0...v1.0.0
 [0.2.0]: https://github.com/antonchen/flashcron/compare/v0.1.0...v0.2.0

@@ -1,6 +1,6 @@
+use super::Warning;
 use crate::error::Result;
 use chrono_tz::Tz;
-use log::warn;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -27,7 +27,7 @@ pub const DEFAULT_API_PORT: u16 = 8080;
 pub const DEFAULT_SCRIPT_DIR: &str = "scripts";
 pub const DEFAULT_SQL_FILE: &str = "flashcron.db";
 
-/// Global settings for FlashCron
+/// Global settings for `FlashCron`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -107,59 +107,72 @@ pub struct Settings {
 // Default Value Functions (invoked by serde)
 //==============================================================================
 
+#[must_use]
 pub fn default_log_level() -> String {
     DEFAULT_LOG_LEVEL.to_string()
 }
 
+#[must_use]
 pub fn default_max_concurrent() -> usize {
     DEFAULT_MAX_CONCURRENT_JOBS
 }
 
+#[must_use]
 pub fn default_shell() -> String {
     "/bin/sh".to_string()
 }
 
+#[must_use]
 pub fn default_shell_args() -> Vec<String> {
     vec!["-c".to_string()]
 }
 
 #[cfg(feature = "web")]
+#[must_use]
 pub fn default_job_history_size() -> usize {
     DEFAULT_JOB_HISTORY_SIZE
 }
 
 #[cfg(feature = "web")]
+#[must_use]
 pub fn default_max_history_size() -> usize {
     DEFAULT_MAX_HISTORY_SIZE
 }
 
 #[cfg(feature = "web")]
+#[must_use]
 pub fn default_api_host() -> String {
     DEFAULT_API_HOST.to_string()
 }
 
 #[cfg(feature = "web")]
+#[must_use]
 pub fn default_api_port() -> u16 {
     DEFAULT_API_PORT
 }
 
 #[cfg(feature = "web")]
+#[must_use]
 pub fn default_script_dir() -> PathBuf {
     PathBuf::from(DEFAULT_SCRIPT_DIR)
 }
 
+#[must_use]
 pub fn default_timezone() -> String {
     DEFAULT_TIMEZONE.to_string()
 }
 
+#[must_use]
 pub fn default_shutdown_timeout() -> u64 {
     DEFAULT_SHUTDOWN_TIMEOUT
 }
 
+#[must_use]
 pub fn default_print_output() -> bool {
     DEFAULT_PRINT_OUTPUT
 }
 
+#[must_use]
 pub fn default_sql_file() -> String {
     DEFAULT_SQL_FILE.to_string()
 }
@@ -200,6 +213,7 @@ impl Settings {
     /// 2. Configured timezone (if not "System")
     /// 3. System timezone
     /// 4. UTC (fallback)
+    #[must_use]
     pub fn effective_timezone(&self) -> Tz {
         // 1. TZ environment variable
         if let Ok(tz_str) = std::env::var("TZ") {
@@ -227,26 +241,30 @@ impl Settings {
     }
 
     /// Get the shell command parts for executing a command
+    #[must_use]
     pub fn shell_command(&self) -> (&str, &[String]) {
         (&self.shell, &self.shell_args)
     }
 
     /// Validate settings that depend on the local runtime environment.
+    ///
+    /// # Errors
+    /// This check only warns about missing directories and always succeeds.
     pub fn validate(&self) -> Result<()> {
+        self.warn_missing_directory(&mut Warning::emit);
+        Ok(())
+    }
+
+    pub(super) fn warn_missing_directory(&self, warn: &mut dyn FnMut(Warning)) {
         if let Some(dir) = &self.working_dir {
             if !dir.exists() {
-                warn!(
-                    status = "global working directory does not exist",
-                    working_dir = &*dir.display().to_string();
-                    ""
-                );
+                warn(Warning::GlobalDirectory(dir.clone()));
             }
         }
-
-        Ok(())
     }
 }
 
+#[must_use]
 pub fn default_ipc_socket() -> PathBuf {
     PathBuf::from(DEFAULT_IPC_SOCKET_FALLBACK)
 }

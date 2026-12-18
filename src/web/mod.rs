@@ -6,30 +6,21 @@ mod scripts;
 mod settings;
 
 use crate::config::Config;
-use crate::config::Job;
 use crate::db::DatabaseManager;
-use crate::ipc::{PackageRestorePhase, PackageRestoreStatus};
-use crate::scheduler::{ScheduledJob, SchedulerHandle, SchedulerState};
+use crate::ipc::{PackageRestorePhase, PackageRestoreSnapshot, PackageRestoreStatus};
+use crate::scheduler::{SchedulerHandle, SchedulerState};
 #[cfg(feature = "dep-manager")]
 use axum::routing::delete;
 use axum::{
-    extract::{Path, Query, Request, State},
+    extract::{Request, State},
     http::{Method, StatusCode},
     middleware::{self, Next},
-    response::{
-        sse::{Event, KeepAlive, Sse},
-        Response,
-    },
+    response::{Html, Response},
     routing::{get, post},
     Json, Router,
 };
-use serde::Serialize;
-use std::convert::Infallible;
-use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tokio_stream::wrappers::ReceiverStream;
-use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -43,6 +34,10 @@ pub struct ApiState {
     pub restore_status_rx: tokio::sync::watch::Receiver<PackageRestoreStatus>,
 }
 
+/// Serve the dashboard and HTTP API on the configured address.
+///
+/// # Errors
+/// Returns an error if the HTTP listener cannot bind or serve requests.
 pub async fn start_api_server(
     state: ApiState,
     host: &str,
@@ -108,9 +103,9 @@ pub async fn start_api_server(
         ))
         .with_state(state);
 
-    let addr = format!("{}:{}", host, port);
+    let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    log::info!(listening = &*format!("http://{}", addr); "");
+    log::info!(listening = &*format!("http://{addr}"); "");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -173,19 +168,28 @@ async fn auth_middleware(
     Ok(next.run(req).await)
 }
 
-async fn ui_handler(State(state): State<ApiState>) -> axum::response::Html<String> {
+async fn ui_handler(State(state): State<ApiState>) -> Html<String> {
     let restore = state.restore_status_rx.borrow().snapshot();
     if restore.phase == PackageRestorePhase::Ready {
-        let html = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
-        let hidden = if cfg!(feature = "dep-manager") {
-            ""
-        } else {
-            "hidden"
-        };
-        axum::response::Html(html.replace("__DEP_MANAGER_HIDDEN__", hidden))
+        dashboard_page()
     } else {
-        axum::response::Html(format!(
-            r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FlashCron package restore</title>
+        restore_page(&restore)
+    }
+}
+
+fn dashboard_page() -> Html<String> {
+    let html = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
+    let hidden = if cfg!(feature = "dep-manager") {
+        ""
+    } else {
+        "hidden"
+    };
+    Html(html.replace("__DEP_MANAGER_HIDDEN__", hidden))
+}
+
+fn restore_page(restore: &PackageRestoreSnapshot) -> Html<String> {
+    Html(format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FlashCron package restore</title>
 <style>body{{font:16px system-ui;margin:0;background:#f4f6f8;color:#202a33}}main{{width:100%;max-width:1280px;box-sizing:border-box;margin:0 auto;padding:32px 16px}}@media(min-width:640px){{main{{padding-left:24px;padding-right:24px}}}}@media(min-width:1024px){{main{{padding-left:32px;padding-right:32px}}}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#111;color:#eee;padding:16px;max-height:65vh;overflow:auto}}button,input{{padding:10px 16px}}</style></head>
 <body><main><h1>Package restore</h1><p id="phase">{}</p><p id="restore-error">{}</p>
 <p id="status-error" role="alert"></p>
@@ -264,15 +268,14 @@ async function retryRestore() {{
 refresh();
 setInterval(refresh, 1000);
 </script></body></html>"#,
-            restore.phase.as_str(),
-            escape_html(
-                restore
-                    .error
-                    .as_deref()
-                    .unwrap_or("Tasks are paused until package restore succeeds.")
-            ),
-        ))
-    }
+        restore.phase.as_str(),
+        escape_html(
+            restore
+                .error
+                .as_deref()
+                .unwrap_or("Tasks are paused until package restore succeeds.")
+        ),
+    ))
 }
 
 fn escape_html(value: &str) -> String {
@@ -322,8 +325,16 @@ async fn get_system_info() -> Json<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{scripts, ApiState};
     use crate::config::Config;
+    use crate::ipc::PackageRestoreStatus;
+    use crate::scheduler::SchedulerState;
+    use axum::{
+        extract::{Path, Query, State},
+        http::StatusCode,
+    };
+    use std::{path::PathBuf, sync::Arc};
+    use tokio::sync::RwLock;
 
     fn test_state(script_dir: PathBuf) -> ApiState {
         let mut config = Config::default();
@@ -355,7 +366,7 @@ mod tests {
             scripts::write_script(
                 State(state.clone()),
                 Path("sample.sh".into()),
-                Query(Default::default()),
+                Query(scripts::ScriptWriteQuery::default()),
                 "#!/bin/sh\necho ok\n".into(),
             )
             .await

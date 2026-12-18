@@ -1,10 +1,18 @@
-use super::*;
+use super::ApiState;
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    Json,
+};
+use serde::Serialize;
+use std::collections::HashMap;
+use uuid::Uuid;
 
 pub(super) async fn get_job_history(
     State(state): State<ApiState>,
     Path(name): Path<String>,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> Result<Json<HistoryResponse>, axum::http::StatusCode> {
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<HistoryResponse>, StatusCode> {
     let limit = params
         .get("limit")
         .and_then(|l| l.parse::<usize>().ok())
@@ -31,22 +39,16 @@ pub(super) struct HistoryResponse {
 
 pub(super) async fn get_history(
     State(state): State<ApiState>,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> Result<Json<HistoryResponse>, axum::http::StatusCode> {
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<HistoryResponse>, StatusCode> {
     let job_name = params.get("job_name");
     let limit = params
         .get("limit")
         .and_then(|l| l.parse::<usize>().ok())
         .unwrap_or(50);
 
-    // Prefer Database for global history
     if let Some(ref db) = state.db {
-        // If job_name is None, we need a global list method in db.rs
-        // I'll update db.rs to handle empty job_name in list()
-        match db
-            .list(job_name.map(|s| s.as_str()).unwrap_or(""), limit)
-            .await
-        {
+        match db.list(job_name.map_or("", String::as_str), limit).await {
             Ok(history) => return Ok(Json(HistoryResponse { history })),
             Err(e) => {
                 log::error!(status = "db history failed", error = &*e.to_string(); "");
@@ -54,7 +56,6 @@ pub(super) async fn get_history(
         }
     }
 
-    // Memory fallback is now always empty since we removed recent_history
     Ok(Json(HistoryResponse {
         history: Vec::new(),
     }))
@@ -63,20 +64,17 @@ pub(super) async fn get_history(
 pub(super) async fn get_execution(
     State(state): State<ApiState>,
     Path(execution_id): Path<Uuid>,
-) -> Result<Json<crate::config::JobExecution>, axum::http::StatusCode> {
-    // 1. Try memory first (Active executions could be added here later)
-
-    // 2. Fallback to database
+) -> Result<Json<crate::config::JobExecution>, StatusCode> {
     if let Some(ref db) = state.db {
         match db.get(execution_id).await {
             Ok(Some(exec)) => return Ok(Json(exec)),
-            Ok(None) => return Err(axum::http::StatusCode::NOT_FOUND),
+            Ok(None) => return Err(StatusCode::NOT_FOUND),
             Err(e) => {
                 log::error!(status = "db lookup failed", error = &*e.to_string(); "");
-                return Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
             }
         }
     }
 
-    Err(axum::http::StatusCode::NOT_FOUND)
+    Err(StatusCode::NOT_FOUND)
 }

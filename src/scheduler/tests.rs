@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::{JobExecution, JobStatus};
 
 fn test_config() -> Config {
     let toml = r#"
@@ -149,7 +150,7 @@ async fn failure_hook_timeout_kills_and_reaps_child() {
         .parse::<i32>()
         .unwrap();
 
-    let result = run_failure_hook_child(
+    let result = super::super::failure_hook::run_child(
         &mut child,
         b"{}\n",
         Duration::from_millis(50),

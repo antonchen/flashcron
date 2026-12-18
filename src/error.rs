@@ -1,12 +1,12 @@
-//! Error types for FlashCron
+//! Error types for `FlashCron`
 
 use std::path::PathBuf;
 use thiserror::Error;
 
-/// Result type alias using FlashCron's Error type
+/// Result type alias using `FlashCron`'s Error type
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Main error type for FlashCron
+/// Main error type for `FlashCron`
 #[derive(Error, Debug)]
 pub enum Error {
     #[error("Configuration error: {0}")]
@@ -130,6 +130,7 @@ impl Error {
     }
 
     /// Check if this is a shutdown error
+    #[must_use]
     pub fn is_shutdown(&self) -> bool {
         matches!(self, Self::Shutdown)
     }

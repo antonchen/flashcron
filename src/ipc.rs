@@ -39,6 +39,7 @@ pub enum PackageRestorePhase {
 }
 
 impl PackageRestorePhase {
+    #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Ready => "ready",
@@ -56,6 +57,7 @@ pub struct PackageRestoreStatus {
 }
 
 impl PackageRestoreStatus {
+    #[must_use]
     pub fn ready() -> Self {
         Self {
             phase: PackageRestorePhase::Ready,
@@ -64,6 +66,7 @@ impl PackageRestoreStatus {
         }
     }
 
+    #[must_use]
     pub fn restoring() -> Self {
         Self {
             phase: PackageRestorePhase::Restoring,
@@ -72,6 +75,7 @@ impl PackageRestoreStatus {
         }
     }
 
+    #[must_use]
     pub fn snapshot(&self) -> PackageRestoreSnapshot {
         PackageRestoreSnapshot {
             phase: self.phase.clone(),
@@ -100,6 +104,7 @@ pub enum IpcResponse {
     Error { message: String },
 }
 
+#[must_use]
 pub fn normalize_config_path(config_path: &Path) -> PathBuf {
     config_path.canonicalize().unwrap_or_else(|_| {
         if config_path.is_absolute() {
@@ -112,19 +117,32 @@ pub fn normalize_config_path(config_path: &Path) -> PathBuf {
     })
 }
 
+#[must_use]
 pub fn default_socket_path() -> PathBuf {
     crate::config::default_ipc_socket()
 }
 
+/// Bind the fixed daemon socket.
+///
+/// # Errors
+/// Returns an error if the socket is in use or cannot be created.
 pub async fn bind_listener(_settings: &Settings) -> Result<(PathBuf, UnixListener)> {
     let socket_path = default_socket_path();
     bind_listener_at(socket_path).await
 }
 
+/// Exchange a JSON request and response with the daemon.
+///
+/// # Errors
+/// Returns an error if socket I/O or JSON encoding or decoding fails.
 pub async fn send_request(request: &IpcRequest) -> Result<IpcResponse> {
     send_request_to_path(default_socket_path(), request).await
 }
 
+/// Send a request using the shared daemon socket.
+///
+/// # Errors
+/// Returns an error if socket I/O or JSON encoding or decoding fails.
 pub async fn send_request_with_config(
     _config_path: &std::path::Path,
     request: &IpcRequest,

@@ -1,4 +1,20 @@
-use super::*;
+use super::ApiState;
+use crate::config::Job;
+use crate::ipc::PackageRestorePhase;
+use crate::scheduler::{JobRunState, ScheduledJob, SchedulerEvent};
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse,
+    },
+    Json,
+};
+use std::convert::Infallible;
+use tokio::sync::{broadcast, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
+use uuid::Uuid;
 
 pub(super) async fn list_jobs(State(state): State<ApiState>) -> Json<Vec<ScheduledJob>> {
     let scheduler = state.scheduler_state.read().await;
@@ -23,8 +39,9 @@ pub(super) async fn stream_job_output(
     State(state): State<ApiState>,
     Path(name): Path<String>,
     Query(query): Query<OutputStreamQuery>,
-) -> Result<impl axum::response::IntoResponse, StatusCode> {
-    let mut events = state.handle.subscribe();
+) -> Result<impl IntoResponse, StatusCode> {
+    // Subscribe before taking the snapshot so updates cannot fall between them.
+    let events = state.handle.subscribe();
     let job = state
         .scheduler_state
         .read()
@@ -33,112 +50,101 @@ pub(super) async fn stream_job_output(
         .get(&name)
         .cloned()
         .ok_or(StatusCode::NOT_FOUND)?;
-    let execution_id = if let Some(expected_id) = query.execution_id {
-        if job.current_execution_id != Some(expected_id)
-            || matches!(
-                job.run_state,
-                crate::scheduler::JobRunState::Queued | crate::scheduler::JobRunState::Starting
-            )
+    let execution_id = job.current_execution_id.ok_or(StatusCode::CONFLICT)?;
+    if let Some(expected) = query.execution_id {
+        if expected != execution_id
+            || matches!(job.run_state, JobRunState::Queued | JobRunState::Starting)
         {
             return Err(StatusCode::CONFLICT);
         }
-        expected_id
-    } else {
-        job.current_execution_id.ok_or(StatusCode::CONFLICT)?
-    };
-    let (sender, receiver) =
-        tokio::sync::mpsc::channel::<std::result::Result<Event, Infallible>>(8);
+    }
+    let (sender, receiver) = mpsc::channel(8);
+    tokio::spawn(forward_job_output(state, job, execution_id, events, sender));
+    Ok(Sse::new(ReceiverStream::new(receiver)).keep_alive(KeepAlive::default()))
+}
 
-    tokio::spawn(async move {
-        let mut sequence = job.output_sequence;
-        if sender
-            .send(Ok(Event::default()
-                .event("output")
-                .id(format!("{execution_id}:{sequence}"))
-                .data(job.live_output)))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        if job.run_state != crate::scheduler::JobRunState::Running {
-            let _ = sender
-                .send(Ok(Event::default()
-                    .event("complete")
-                    .data(execution_id.to_string())))
-                .await;
-            return;
-        }
+fn output_event(execution_id: Uuid, sequence: u64, output: String) -> Event {
+    Event::default()
+        .event("output")
+        .id(format!("{execution_id}:{sequence}"))
+        .data(output)
+}
 
+async fn forward_job_output(
+    state: ApiState,
+    job: ScheduledJob,
+    execution_id: Uuid,
+    mut events: broadcast::Receiver<SchedulerEvent>,
+    sender: mpsc::Sender<Result<Event, Infallible>>,
+) {
+    let mut sequence = job.output_sequence;
+    let initial = output_event(execution_id, sequence, job.live_output);
+    if sender.send(Ok(initial)).await.is_err() {
+        return;
+    }
+    if job.run_state == JobRunState::Running {
         loop {
             let event = tokio::select! {
-                _ = sender.closed() => break,
+                () = sender.closed() => return,
                 event = events.recv() => event,
             };
             match event {
-                Ok(crate::scheduler::SchedulerEvent::JobOutput {
+                Ok(SchedulerEvent::JobOutput {
                     job_name,
-                    execution_id: event_id,
-                    sequence: event_sequence,
+                    execution_id: id,
+                    sequence: next,
                     output,
-                }) if job_name == name && event_id == execution_id && event_sequence > sequence => {
-                    sequence = event_sequence;
-                    let event = Event::default()
-                        .event("output")
-                        .id(format!("{execution_id}:{sequence}"))
-                        .data(output);
-                    if sender.send(Ok(event)).await.is_err() {
-                        break;
+                }) if job_name == job.name && id == execution_id && next > sequence => {
+                    sequence = next;
+                    if sender
+                        .send(Ok(output_event(execution_id, sequence, output)))
+                        .await
+                        .is_err()
+                    {
+                        return;
                     }
                 }
-                Ok(crate::scheduler::SchedulerEvent::JobCompleted {
+                Ok(SchedulerEvent::JobCompleted {
                     job_name,
-                    execution_id: event_id,
+                    execution_id: id,
                     ..
-                }) if job_name == name && event_id == execution_id => {
-                    let _ = sender
-                        .send(Ok(Event::default()
-                            .event("complete")
-                            .data(execution_id.to_string())))
-                        .await;
-                    break;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    let current = state.scheduler_state.read().await.jobs.get(&name).cloned();
-                    let Some(current) = current else { break };
+                }) if job_name == job.name && id == execution_id => break,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let current = state
+                        .scheduler_state
+                        .read()
+                        .await
+                        .jobs
+                        .get(&job.name)
+                        .cloned();
+                    let Some(current) = current else { return };
                     if current.output_sequence > sequence {
                         sequence = current.output_sequence;
-                        let event = Event::default()
-                            .event("output")
-                            .id(format!("{execution_id}:{sequence}"))
-                            .data(current.live_output);
-                        if sender.send(Ok(event)).await.is_err() {
-                            break;
+                        let snapshot = output_event(execution_id, sequence, current.live_output);
+                        if sender.send(Ok(snapshot)).await.is_err() {
+                            return;
                         }
                     }
                     if current.current_execution_id != Some(execution_id)
-                        || current.run_state != crate::scheduler::JobRunState::Running
+                        || current.run_state != JobRunState::Running
                     {
-                        let _ = sender
-                            .send(Ok(Event::default()
-                                .event("complete")
-                                .data(execution_id.to_string())))
-                            .await;
                         break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Err(broadcast::error::RecvError::Closed) => return,
                 _ => {}
             }
         }
-    });
-
-    Ok(Sse::new(ReceiverStream::new(receiver)).keep_alive(KeepAlive::default()))
+    }
+    let complete = Event::default()
+        .event("complete")
+        .data(execution_id.to_string());
+    let _ = sender.send(Ok(complete)).await;
 }
 
 #[derive(serde::Deserialize)]
 pub(super) struct OutputStreamQuery {
-    execution_id: Option<uuid::Uuid>,
+    execution_id: Option<Uuid>,
 }
 
 pub(super) async fn create_job(
@@ -189,17 +195,15 @@ pub(super) async fn save_job(
             "Use 1-128 letters, digits, dots, hyphens or underscores for the job name.".into(),
         ));
     }
-    let job: Job = serde_json::from_value(payload)
+    let mut job: Job = serde_json::from_value(payload)
         .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
-    let mut job = job;
-    job.compile_schedule().map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("Invalid schedule: {error}"),
-        )
+    job.prepare_for_save(&name).map_err(|error| {
+        let message = match error {
+            crate::error::Error::CronParse { reason, .. } => format!("Invalid schedule: {reason}"),
+            other => other.to_string(),
+        };
+        (StatusCode::BAD_REQUEST, message)
     })?;
-    job.validate(&name)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
 
     state.db.as_ref().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,

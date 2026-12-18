@@ -28,7 +28,7 @@ These are product profiles, not three separate applications. Preserve the existi
 - Keep scheduler operations asynchronous: use the existing priority queue and Tokio message passing; do not block Tokio worker threads.
 - Preserve the project's structured `log` key-value style for runtime state changes. Do not include secrets in log fields.
 - Handle child process stdout and stderr, cancellation, and configured job timeouts without blocking the runtime.
-- Keep the dashboard self-contained in `src/api/index.html`; handle failed frontend HTTP requests.
+- Keep the dashboard self-contained in `src/web/index.html`; handle failed frontend HTTP requests.
 - When behavior changes, inspect callers, tests, feature flags, Dockerfiles, release workflows, examples, README files, and `docs/CHANGELOG.md` as applicable.
 - Add focused tests for meaningful behavior changes and regressions. Avoid tests that only restate implementation details.
 - For Rust changes, keep formatting and lint checks clean and run relevant tests when authorized. Do not run builds or tests for documentation-only changes.

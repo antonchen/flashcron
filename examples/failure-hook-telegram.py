@@ -20,6 +20,7 @@ SEND_OUTPUT = True
 def main():
     event = json.load(sys.stdin)
     if event["trigger"] not in ALLOWED_TRIGGERS:
+        print(f"Telegram skipped: trigger={event['trigger']} not in ALLOWED_TRIGGERS", file=sys.stderr)
         return
     if not BOT_TOKEN or not CHAT_IDS:
         raise ValueError("Configure BOT_TOKEN and CHAT_IDS first")
@@ -76,7 +77,7 @@ def main():
             except URLError:
                 raise RuntimeError("Telegram connection failed") from None
             if not result.get("ok"):
-                raise RuntimeError("Telegram rejected the notification")
+                raise RuntimeError(result.get("description", "Telegram rejected the notification"))
 
 
 if __name__ == "__main__":

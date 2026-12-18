@@ -14,15 +14,15 @@ fn database(runtime: &Runtime, temp_dir: &TempDir) -> DatabaseManager {
         .unwrap()
 }
 
-fn execution(job_name: String) -> JobExecution {
-    let mut execution = JobExecution::new(&job_name, "manual");
+fn execution(job_name: &str) -> JobExecution {
+    let mut execution = JobExecution::new(job_name, "manual");
     execution.complete_success(0, Some("benchmark output\n".repeat(8)));
     execution
 }
 
 fn seed_history(runtime: &Runtime, db: &DatabaseManager, count: usize) {
     for index in 0..count {
-        let exec = execution(format!("job-{index}"));
+        let exec = execution(&format!("job-{index}"));
         runtime.block_on(db.save(exec, 100, 10000)).unwrap();
     }
 }
@@ -35,10 +35,10 @@ fn bench_sqlite(c: &mut Criterion) {
             || {
                 let temp_dir = tempfile::tempdir().unwrap();
                 let db = database(&runtime, &temp_dir);
-                (db, execution("bench-job".to_owned()), temp_dir)
+                (db, execution("bench-job"), temp_dir)
             },
             |(db, exec, temp_dir)| {
-                black_box(runtime.block_on(db.save(exec, 100, 10000)).unwrap());
+                runtime.block_on(db.save(exec, 100, 10000)).unwrap();
                 (db, temp_dir)
             },
             BatchSize::PerIteration,

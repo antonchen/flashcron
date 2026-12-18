@@ -33,7 +33,9 @@ Be respectful, inclusive, and constructive. We're all here to build something gr
 3. Make your changes
 4. Add tests for new functionality
 5. Run the test suite: `cargo test`
-6. Run clippy: `cargo clippy -- -D warnings`
+6. Run `cargo clippy --locked --all-targets --all-features -- -D warnings`.
+   CI enforces the default checks and the rules selected in `Cargo.toml`.
+   Use `clippy::pedantic` for additional review suggestions.
 7. Run rustfmt: `cargo fmt`
 8. Commit with clear messages
 9. Push and create a Pull Request

@@ -2,7 +2,10 @@ use super::DatabaseManager;
 use crate::error::{Error, Result};
 
 impl DatabaseManager {
-    #[cfg(feature = "dep-manager")]
+    /// Load failed and pending entries for runtime synchronization.
+    ///
+    /// # Errors
+    /// Returns an error if the pending or failed entries cannot be read.
     pub async fn get_pending_packages(&self) -> Result<Vec<crate::dep_manager::ManagedPackage>> {
         self.conn
             .call(|conn| -> rusqlite::Result<_> {
@@ -18,7 +21,10 @@ impl DatabaseManager {
             .map_err(|e| Error::Config(e.to_string()))
     }
 
-    #[cfg(feature = "dep-manager")]
+    /// Record the installation result for a manifest entry.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite cannot write the installation result.
     pub async fn update_package_status(
         &self,
         id: i64,
@@ -36,7 +42,10 @@ impl DatabaseManager {
         }).await.map_err(|e| Error::Config(e.to_string()))
     }
 
-    #[cfg(feature = "dep-manager")]
+    /// Queue packages for installation and return their manifest IDs.
+    ///
+    /// # Errors
+    /// Returns an error if the manifest transaction cannot be committed or an entry cannot be saved.
     pub async fn add_packages(
         &self,
         pkg_type: crate::dep_manager::PkgType,
@@ -64,7 +73,10 @@ impl DatabaseManager {
         }).await.map_err(|e| Error::Config(e.to_string()))
     }
 
-    #[cfg(feature = "dep-manager")]
+    /// Remove a batch of manifest entries atomically.
+    ///
+    /// # Errors
+    /// Returns an error if any ID is missing or the transaction fails.
     pub async fn delete_packages(&self, ids: Vec<i64>) -> Result<()> {
         self.conn
             .call(move |conn| -> rusqlite::Result<_> {
@@ -82,7 +94,10 @@ impl DatabaseManager {
             .map_err(|e| Error::Config(e.to_string()))
     }
 
-    #[cfg(feature = "dep-manager")]
+    /// Load the complete manifest, including installed packages.
+    ///
+    /// # Errors
+    /// Returns an error if the manifest cannot be queried or decoded.
     pub async fn list_packages(&self) -> Result<Vec<crate::dep_manager::ManagedPackage>> {
         self.conn
             .call(|conn| -> rusqlite::Result<_> {

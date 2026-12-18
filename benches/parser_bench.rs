@@ -2,6 +2,7 @@
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use cron::Schedule;
+use std::fmt::Write;
 use std::hint::black_box;
 use std::str::FromStr;
 
@@ -114,7 +115,8 @@ fn generate_config(job_count: usize) -> String {
     );
 
     for i in 0..job_count {
-        config.push_str(&format!(
+        write!(
+            config,
             r#"[jobs.job_{i}]
 schedule = "*/5 * * * *"
 command = "echo job {i}"
@@ -122,9 +124,9 @@ description = "Test job {i}"
 timeout = 60
 retry_count = 3
 
-"#,
-            i = i
-        ));
+"#
+        )
+        .unwrap();
     }
 
     config

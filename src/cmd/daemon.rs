@@ -16,13 +16,14 @@ const INTERNAL_DAEMON_ENV: &str = "FLASHCRON_INTERNAL_DAEMON";
 pub async fn run_daemon(
     config_path: PathBuf,
     daemon: bool,
-    log_level: Option<String>,
+    log_level: Option<&str>,
     json: bool,
+    take_config: impl FnOnce() -> flashcron::Result<Config>,
 ) -> Result<()> {
     if daemon && std::env::var_os(INTERNAL_DAEMON_ENV).is_none() {
-        let mut child = spawn_background_process(log_level.as_deref(), json, &config_path)?;
-        wait_for_socket_ready(&config_path, &mut child).await?;
-        let socket_path = ipc_socket_path(Some(config_path.as_path()))?;
+        let mut child = spawn_background_process(log_level, json, &config_path)?;
+        wait_for_socket_ready(&mut child).await?;
+        let socket_path = ipc::default_socket_path();
         info!(
             status = "background ready",
             config = config_path.to_string_lossy().as_ref(),
@@ -32,216 +33,224 @@ pub async fn run_daemon(
         return Ok(());
     }
 
-    run_supervisor(config_path).await
+    let runtime = Runtime::initialize(&config_path, take_config).await?;
+    run_supervisor(config_path, runtime).await
 }
 
-async fn run_supervisor(config_path: PathBuf) -> Result<()> {
-    info!(
-        status = "starting",
-        config = config_path.to_string_lossy().as_ref();
-        ""
-    );
-
-    #[allow(unused_mut)]
-    let mut config = {
-        #[cfg(feature = "web")]
-        {
-            Config::from_file_settings(&config_path)
-        }
-        #[cfg(not(feature = "web"))]
-        {
-            Config::from_file(&config_path)
-        }
-    }
-    .with_context(|| format!("Failed to load config from {:?}", config_path))?;
-
+struct Runtime {
+    config: Config,
+    db: Option<flashcron::db::DatabaseManager>,
     #[cfg(feature = "web")]
-    {
-        if config.settings.api_token.is_none() {
-            let token = Uuid::new_v4().to_string();
-            persist_api_token(&config_path, &token)?;
-            config.settings.api_token = Some(token);
-        }
-    }
+    restore_status: tokio::sync::watch::Sender<PackageRestoreStatus>,
+    restore_status_rx: tokio::sync::watch::Receiver<PackageRestoreStatus>,
+}
 
+struct Services {
+    watcher: tokio::task::JoinHandle<()>,
+    ipc: tokio::task::JoinHandle<()>,
+    signal: tokio::task::JoinHandle<()>,
     #[cfg(feature = "web")]
-    let api_host = config.settings.api_host.clone();
-    #[cfg(feature = "web")]
-    let api_port = config.settings.api_port;
-    #[cfg(feature = "web")]
-    let sql_file = config.settings.sql_file.clone();
+    api: tokio::task::JoinHandle<()>,
+    socket_path: PathBuf,
+}
 
-    #[cfg(feature = "web")]
-    let db = Some(
-        flashcron::db::DatabaseManager::init(&config.settings.sql_file)
-            .await
-            .context("Failed to initialize web database")?,
-    );
-    #[cfg(not(feature = "web"))]
-    let db = None;
-
-    #[cfg(feature = "web")]
-    if let Some(ref db) = db {
-        let mut jobs = db.list_jobs().await.context("Failed to load web jobs")?;
-        for (name, job) in &mut jobs {
-            job.compile_schedule().map_err(|reason| {
-                anyhow::anyhow!("Invalid schedule for stored job '{name}': {reason}")
-            })?;
-            job.validate(name)?;
-        }
-        config.jobs = jobs;
-        let active_jobs = config.jobs.keys().cloned().collect();
-        if let Err(e) = db
-            .cleanup(
-                active_jobs,
-                config.settings.job_history_size,
-                config.settings.max_history_size,
-            )
-            .await
-        {
-            warn!(status = "db cleanup failed", error = &*e.to_string(); "");
-        }
-    }
-
-    info!(
-        status = "config loaded",
-        total = config.jobs.len(),
-        enabled = config.enabled_jobs().count();
-        ""
-    );
-
-    let initial_restore_status = {
-        #[cfg(feature = "dep-manager")]
-        {
-            if db.is_some() {
-                PackageRestoreStatus::restoring()
-            } else {
-                PackageRestoreStatus {
-                    phase: ipc::PackageRestorePhase::Failed,
-                    output: Vec::new(),
-                    error: Some("Package database is unavailable".to_string()),
-                }
-            }
-        }
-        #[cfg(not(feature = "dep-manager"))]
-        {
-            PackageRestoreStatus::ready()
-        }
-    };
-    #[cfg(any(feature = "web", feature = "dep-manager"))]
-    let (restore_status, restore_status_rx) = tokio::sync::watch::channel(initial_restore_status);
-    #[cfg(not(any(feature = "web", feature = "dep-manager")))]
-    let (_, restore_status_rx) = tokio::sync::watch::channel(initial_restore_status);
-    #[cfg(feature = "web")]
-    let package_db = std::sync::Arc::new(tokio::sync::RwLock::new(db.clone()));
-
-    let shutdown_timeout = config.settings.shutdown_timeout;
-    let (socket_path, listener) = ipc::bind_listener(&config.settings).await?;
-    info!(
-        status = "ipc listening",
-        socket = socket_path.to_string_lossy().as_ref();
-        ""
-    );
-    let (scheduler, handle) = Scheduler::new_with_restore_status(
-        config,
-        config_path.clone(),
-        db.clone(),
-        restore_status_rx.clone(),
-    );
-
-    let ipc_task = {
-        let handle = handle.clone();
-        let config_path = config_path.clone();
-        let db = db.clone();
-        let restore_status_rx = restore_status_rx.clone();
+async fn run_supervisor(config_path: PathBuf, runtime: Runtime) -> Result<()> {
+    #[cfg(feature = "dep-manager")]
+    let db = runtime.db.clone();
+    #[cfg(feature = "dep-manager")]
+    let restore_tx = runtime.restore_status.clone();
+    let (scheduler, services) = runtime.start_services(config_path).await?;
+    let scheduler_task = tokio::spawn(scheduler.run());
+    #[cfg(feature = "dep-manager")]
+    let restore_task = db.map(|db| {
         tokio::spawn(async move {
-            if let Err(e) =
-                start_ipc_server(listener, handle, config_path, db, restore_status_rx).await
-            {
-                error!(status = "ipc server error", error = &*e.to_string(); "");
+            if let Err(e) = flashcron::dep_manager::restore_packages(&db, restore_tx).await {
+                error!(status = "package restore failed", error = &*e.to_string(); "");
             }
         })
-    };
-
-    #[cfg(feature = "web")]
-    let api_task = {
-        let api_state = flashcron::web::ApiState {
-            config: scheduler.get_config(),
-            scheduler_state: scheduler.get_state(),
-            handle: handle.clone(),
-            db: db.clone(),
-            package_db: package_db.clone(),
-            sql_file: sql_file.clone(),
-            restore_status: restore_status.clone(),
-            restore_status_rx: restore_status_rx.clone(),
-        };
-        Some(tokio::spawn(async move {
-            if let Err(e) = flashcron::web::start_api_server(api_state, &api_host, api_port).await {
-                error!(status = "api server error", error = &*e.to_string(); "");
-            }
-        }))
-    };
-    #[cfg(not(feature = "web"))]
-    let api_task: Option<tokio::task::JoinHandle<()>> = None;
-
-    let reload_handle = handle.clone();
-    let watch_path = config_path.clone();
-    let watcher_task = tokio::spawn(async move {
-        if let Err(e) = watch_config_file(watch_path, reload_handle).await {
-            error!(status = "config watcher error", error = &*e.to_string(); "");
-        }
     });
-
-    let scheduler_handle_for_sig = handle.clone();
-    let signal_task = tokio::spawn(async move {
-        if let Err(e) = wait_for_shutdown_signal(shutdown_timeout).await {
-            error!(status = "signal handler error", error = &*e.to_string(); "");
-        }
-        let _ = scheduler_handle_for_sig.shutdown().await;
-    });
-
-    #[allow(unused_mut)]
-    let mut scheduler_task = tokio::spawn(scheduler.run());
-
+    match scheduler_task.await {
+        Ok(Ok(())) => (),
+        Ok(Err(e)) => error!(status = "scheduler error", error = &*e.to_string(); ""),
+        Err(e) => error!(status = "scheduler task failed", error = &*e.to_string(); ""),
+    }
     #[cfg(feature = "dep-manager")]
-    {
-        if let Some(db) = package_db.read().await.clone() {
-            let restore_tx = restore_status.clone();
-            let mut restore_task = tokio::spawn(async move {
-                flashcron::dep_manager::restore_packages(&db, restore_tx).await
-            });
-            tokio::select! {
-                result = &mut restore_task => {
-                    if let Ok(Err(e)) = result {
-                        error!(status = "package restore failed", error = &*e.to_string(); "");
-                    }
-                }
-                result = &mut scheduler_task => {
-                    if let Ok(Err(e)) = result {
-                        error!(status = "scheduler error", error = &*e.to_string(); "");
-                    }
-                    restore_task.abort();
-                }
-            }
-        }
-    }
-
-    if !scheduler_task.is_finished() {
-        if let Err(e) = scheduler_task.await {
-            error!(status = "scheduler task failed", error = &*e.to_string(); "");
-        }
-    }
-
-    watcher_task.abort();
-    ipc_task.abort();
-    signal_task.abort();
-    if let Some(task) = api_task {
+    if let Some(task) = restore_task {
         task.abort();
     }
-    let _ = std::fs::remove_file(&socket_path);
-
-    info!(status = "stopped"; "");
+    services.shutdown();
     Ok(())
+}
+
+impl Runtime {
+    async fn initialize(
+        config_path: &Path,
+        take_config: impl FnOnce() -> flashcron::Result<Config>,
+    ) -> Result<Self> {
+        info!(
+            status = "starting",
+            config = config_path.to_string_lossy().as_ref();
+            ""
+        );
+
+        let config = take_config()
+            .with_context(|| format!("Failed to load config from {}", config_path.display()))?;
+
+        #[cfg(feature = "web")]
+        let (config, db) = {
+            let mut config = config;
+            if config.settings.api_token.is_none() {
+                let token = Uuid::new_v4().to_string();
+                persist_api_token(config_path, &token)?;
+                config.settings.api_token = Some(token);
+            }
+
+            let db = flashcron::db::DatabaseManager::init(&config.settings.sql_file)
+                .await
+                .context("Failed to initialize web database")?;
+            config.jobs = super::load_stored_jobs(&db, Some("Failed to load web jobs")).await?;
+            let active_jobs = config.jobs.keys().cloned().collect();
+            if let Err(e) = db
+                .cleanup(
+                    active_jobs,
+                    config.settings.job_history_size,
+                    config.settings.max_history_size,
+                )
+                .await
+            {
+                warn!(status = "db cleanup failed", error = &*e.to_string(); "");
+            }
+            (config, Some(db))
+        };
+        #[cfg(not(feature = "web"))]
+        let db = None;
+
+        info!(
+            status = "config loaded",
+            total = config.jobs.len(),
+            enabled = config.enabled_jobs().count();
+            ""
+        );
+
+        #[cfg(feature = "dep-manager")]
+        let initial_restore_status = PackageRestoreStatus::restoring();
+        #[cfg(not(feature = "dep-manager"))]
+        let initial_restore_status = PackageRestoreStatus::ready();
+        #[cfg(feature = "web")]
+        let (restore_status, restore_status_rx) =
+            tokio::sync::watch::channel(initial_restore_status);
+        #[cfg(not(feature = "web"))]
+        let (_, restore_status_rx) = tokio::sync::watch::channel(initial_restore_status);
+        Ok(Self {
+            config,
+            db,
+            #[cfg(feature = "web")]
+            restore_status,
+            restore_status_rx,
+        })
+    }
+
+    async fn start_services(self, config_path: PathBuf) -> Result<(Scheduler, Services)> {
+        let Self {
+            config,
+            db,
+            #[cfg(feature = "web")]
+            restore_status,
+            restore_status_rx,
+        } = self;
+        let shutdown_timeout = config.settings.shutdown_timeout;
+        #[cfg(feature = "web")]
+        let api_host = config.settings.api_host.clone();
+        #[cfg(feature = "web")]
+        let api_port = config.settings.api_port;
+        #[cfg(feature = "web")]
+        let sql_file = config.settings.sql_file.clone();
+        let (socket_path, listener) = ipc::bind_listener(&config.settings).await?;
+        info!(
+            status = "ipc listening",
+            socket = socket_path.to_string_lossy().as_ref();
+            ""
+        );
+        let (scheduler, handle) = Scheduler::new_with_restore_status(
+            config,
+            config_path.clone(),
+            db.clone(),
+            restore_status_rx.clone(),
+        );
+
+        let ipc_task = {
+            let handle = handle.clone();
+            let config_path = config_path.clone();
+            let db = db.clone();
+            let restore_status_rx = restore_status_rx.clone();
+            tokio::spawn(async move {
+                if let Err(e) =
+                    start_ipc_server(listener, handle, config_path, db, restore_status_rx).await
+                {
+                    error!(status = "ipc server error", error = &*e.to_string(); "");
+                }
+            })
+        };
+
+        #[cfg(feature = "web")]
+        let api_task = {
+            let api_state = flashcron::web::ApiState {
+                config: scheduler.get_config(),
+                scheduler_state: scheduler.get_state(),
+                handle: handle.clone(),
+                db: db.clone(),
+                package_db: std::sync::Arc::new(tokio::sync::RwLock::new(db.clone())),
+                sql_file,
+                restore_status,
+                restore_status_rx,
+            };
+            tokio::spawn(async move {
+                if let Err(e) =
+                    flashcron::web::start_api_server(api_state, &api_host, api_port).await
+                {
+                    error!(status = "api server error", error = &*e.to_string(); "");
+                }
+            })
+        };
+        let reload_handle = handle.clone();
+        let watch_path = config_path;
+        let watcher_task = tokio::spawn(async move {
+            if let Err(e) = watch_config_file(watch_path, reload_handle).await {
+                error!(status = "config watcher error", error = &*e.to_string(); "");
+            }
+        });
+
+        let signal_task = tokio::spawn(async move {
+            if let Err(e) = wait_for_shutdown_signal(shutdown_timeout).await {
+                error!(status = "signal handler error", error = &*e.to_string(); "");
+            }
+            let _ = handle.shutdown().await;
+        });
+
+        Ok((
+            scheduler,
+            Services {
+                watcher: watcher_task,
+                ipc: ipc_task,
+                signal: signal_task,
+                #[cfg(feature = "web")]
+                api: api_task,
+                socket_path,
+            },
+        ))
+    }
+}
+
+impl Services {
+    fn shutdown(self) {
+        self.watcher.abort();
+        self.ipc.abort();
+        self.signal.abort();
+        #[cfg(feature = "web")]
+        self.api.abort();
+        let _ = std::fs::remove_file(self.socket_path);
+        info!(status="stopped"; "");
+    }
 }
 
 #[cfg(feature = "web")]
@@ -250,10 +259,11 @@ fn persist_api_token(config_path: &Path, token: &str) -> Result<()> {
     let mut document = content
         .parse::<toml_edit::DocumentMut>()
         .context("Failed to parse config for API token persistence")?;
-    if !document["settings"].is_table() {
-        document["settings"] = toml_edit::table();
+    let settings = document.entry("settings").or_insert(toml_edit::table());
+    if !settings.is_table() {
+        *settings = toml_edit::table();
     }
-    document["settings"]["api_token"] = toml_edit::value(token);
+    settings["api_token"] = toml_edit::value(token);
     std::fs::write(config_path, document.to_string())
         .context("Failed to persist generated API token")
 }
@@ -277,6 +287,7 @@ fn spawn_background_process(
     }
     command.arg("run");
     command.stdin(Stdio::null());
+    // SAFETY: The child only calls setsid before exec, without accessing shared state.
     unsafe {
         command.pre_exec(|| {
             nix::unistd::setsid()
@@ -290,16 +301,16 @@ fn spawn_background_process(
         .with_context(|| "Failed to spawn background daemon")
 }
 
-async fn wait_for_socket_ready(config_path: &Path, child: &mut std::process::Child) -> Result<()> {
+async fn wait_for_socket_ready(child: &mut std::process::Child) -> Result<()> {
     for _ in 0..50 {
-        match ipc::send_request_with_config(config_path, &IpcRequest::Status).await {
+        match ipc::send_request(&IpcRequest::Status).await {
             Ok(IpcResponse::Status(_)) => return Ok(()),
             Ok(_) => break,
             Err(_) => {}
         }
 
         if let Some(status) = child.try_wait()? {
-            bail!("Background daemon exited early with status {}", status);
+            bail!("Background daemon exited early with status {status}");
         }
 
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -389,24 +400,10 @@ async fn handle_ipc_client(
     Ok(())
 }
 
-pub(super) fn ipc_socket_path(config_path: Option<&Path>) -> Result<PathBuf> {
-    let _ = config_path;
-    Ok(ipc::default_socket_path())
-}
-
-pub(super) async fn send_ipc_request(
-    config_path: Option<&Path>,
-    request: &IpcRequest,
-) -> Result<IpcResponse> {
-    match config_path {
-        Some(path) => Ok(ipc::send_request_with_config(path, request).await?),
-        None => Ok(ipc::send_request(request).await?),
-    }
-}
-
 async fn wait_for_shutdown_signal(timeout_secs: u64) -> Result<()> {
-    let timeout_str = format!("{}s", timeout_secs);
     use tokio::signal::unix::{signal, SignalKind};
+
+    let timeout_str = format!("{timeout_secs}s");
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sighup = signal(SignalKind::hangup())?;
@@ -431,11 +428,10 @@ async fn watch_config_file(
     let (tx, rx) = mpsc::channel();
     let watch_dir = path
         .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let target_name = path
         .file_name()
-        .map(|name| name.to_owned())
+        .map(ToOwned::to_owned)
         .ok_or_else(|| anyhow::anyhow!("Config file name is missing"))?;
 
     let mut watcher = RecommendedWatcher::new(
@@ -480,7 +476,7 @@ async fn watch_config_file(
                 }
             }
             Ok(Err(e)) => {
-                error!(status = "watch error", error = &*format!("{:?}", e); "");
+                error!(status = "watch error", error = &*format!("{e:?}"); "");
             }
             Err(mpsc::TryRecvError::Empty) => {
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -490,4 +486,24 @@ async fn watch_config_file(
     }
 
     Ok(())
+}
+
+#[cfg(all(test, feature = "web"))]
+mod tests {
+    use super::persist_api_token;
+    use std::fs;
+
+    #[test]
+    fn persist_api_token_creates_missing_settings_table() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("flashcron.toml");
+        fs::write(&path, "# keep this comment\n").unwrap();
+
+        persist_api_token(&path, "generated-token").unwrap();
+
+        let content = fs::read_to_string(path).unwrap();
+        assert!(content.contains("# keep this comment"));
+        assert!(content.contains("[settings]"));
+        assert!(content.contains("api_token = \"generated-token\""));
+    }
 }

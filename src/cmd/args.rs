@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
-/// FlashCron - A lightweight, efficient cron daemon
+/// `FlashCron` - A lightweight, efficient cron daemon
 #[derive(Parser)]
 #[command(name = "flashcron")]
 #[command(author, version, about, long_about = None)]

@@ -1,34 +1,6 @@
-use super::seed_web_job;
-
-#[cfg(feature = "web")]
-struct TestDaemon(std::process::Child);
-
-#[cfg(feature = "web")]
-impl Drop for TestDaemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-#[cfg(feature = "web")]
-async fn wait_for_daemon_ready(config_path: &std::path::Path) {
-    use flashcron::ipc::{IpcRequest, IpcResponse};
-    use std::time::Duration;
-
-    let mut ready = false;
-    for _ in 0..50 {
-        match flashcron::ipc::send_request_with_config(config_path, &IpcRequest::Status).await {
-            Ok(IpcResponse::Status(_)) => {
-                ready = true;
-                break;
-            }
-            _ => tokio::time::sleep(Duration::from_millis(100)).await,
-        }
-    }
-
-    assert!(ready, "daemon did not become ready");
-}
+use super::{seed_web_job, wait_for_daemon_ready, TestDaemon};
+use std::path::Path;
+use std::time::Duration;
 
 #[cfg(feature = "web")]
 fn write_test_web_config(
@@ -43,16 +15,21 @@ fn write_test_web_config(
         .local_addr()
         .unwrap()
         .port();
-    let mut settings = format!(
-        "sql_file = {:?}\napi_host = \"127.0.0.1\"\napi_port = {}\napi_token = \"secret\"\n",
-        db_path, port
-    );
+    let mut settings = toml::Table::new();
+    settings.insert("sql_file".into(), toml::Value::try_from(&db_path).unwrap());
+    settings.insert("api_host".into(), "127.0.0.1".into());
+    settings.insert("api_port".into(), i64::from(port).into());
+    settings.insert("api_token".into(), "secret".into());
     if let Some(path) = failure_hook {
-        settings.push_str(&format!("failure_hook = {:?}\n", path));
+        settings.insert("failure_hook".into(), toml::Value::try_from(path).unwrap());
     }
     if let Some(limit) = max_concurrent_jobs {
-        settings.push_str(&format!("max_concurrent_jobs = {limit}\n"));
+        settings.insert(
+            "max_concurrent_jobs".into(),
+            toml::Value::try_from(limit).unwrap(),
+        );
     }
+    let settings = toml::to_string(&settings).unwrap();
     std::fs::write(&config_path, format!("[settings]\n{settings}")).unwrap();
     (config_path, db_path, port)
 }
@@ -69,8 +46,9 @@ async fn start_test_daemon(config_path: &std::path::Path) -> TestDaemon {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    let daemon = TestDaemon(child);
     wait_for_daemon_ready(config_path).await;
-    TestDaemon(child)
+    daemon
 }
 
 #[cfg(feature = "web")]
@@ -85,49 +63,35 @@ fn test_http_client() -> reqwest::Client {
 #[cfg(feature = "web")]
 #[tokio::test]
 async fn test_web_job_and_script_management() {
-    let _ipc_guard = super::lock_ipc_tests();
     use flashcron::ipc::{IpcRequest, IpcResponse};
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::process::Stdio;
-    use std::time::Duration;
+    let _ipc_guard = super::IPC_TEST_LOCK.lock().await;
 
     let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let config_path = temp.path().join("flashcron.toml");
-    let db_path = temp.path().join("flashcron.db");
+    let (config_path, db_path, port) = write_test_web_config(&temp, None, None);
     let script_dir = temp.path().join("scripts");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    fs::write(
-        &config_path,
-        format!(
-            "[settings]\nsql_file = {:?}\napi_host = \"127.0.0.1\"\napi_port = {}\napi_token = \"secret\"\nscript_dir = {:?}\n",
-            db_path, port, script_dir
-        ),
-    )
-    .unwrap();
-
-    let mut child = TestDaemon(
-        std::process::Command::new(assert_cmd::cargo::cargo_bin("flashcron"))
-            .arg("--config")
-            .arg(&config_path)
-            .arg("run")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    wait_for_daemon_ready(&config_path).await;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
+    let mut child = start_test_daemon(&config_path).await;
+    let client = test_http_client();
     let base = format!("http://127.0.0.1:{port}");
 
+    create_and_update_job(&client, &base, &config_path).await;
+    save_script_and_check_access(&client, &base).await;
+    trigger_and_stream_job(&client, &base).await;
+    delete_script_and_job(&client, &base, &script_dir, &db_path).await;
+
+    let stop = flashcron::ipc::send_request_with_config(&config_path, &IpcRequest::Stop)
+        .await
+        .unwrap();
+    assert!(matches!(stop, IpcResponse::Stopped));
+    for _ in 0..50 {
+        if child.0.try_wait().unwrap().is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("daemon did not stop after test");
+}
+
+async fn create_and_update_job(client: &reqwest::Client, base: &str, config_path: &Path) {
     let public_list = client.get(format!("{base}/api/jobs")).send().await.unwrap();
     assert_eq!(public_list.status(), reqwest::StatusCode::OK);
 
@@ -203,7 +167,7 @@ async fn test_web_job_and_script_management() {
 
     let cli_list = std::process::Command::new(assert_cmd::cargo::cargo_bin("flashcron"))
         .arg("--config")
-        .arg(&config_path)
+        .arg(config_path)
         .arg("list")
         .output()
         .unwrap();
@@ -211,7 +175,9 @@ async fn test_web_job_and_script_management() {
     let cli_jobs = String::from_utf8_lossy(&cli_list.stdout);
     assert!(cli_jobs.contains("api-created"));
     assert!(!cli_jobs.contains("toml-only-job"));
+}
 
+async fn save_script_and_check_access(client: &reqwest::Client, base: &str) {
     let saved_script = client
         .put(format!("{base}/api/scripts/hello.sh"))
         .header("Runtime-Id", "secret")
@@ -246,6 +212,9 @@ async fn test_web_job_and_script_management() {
         .await
         .unwrap();
     assert_eq!(no_active_output.status(), reqwest::StatusCode::CONFLICT);
+}
+
+async fn trigger_and_stream_job(client: &reqwest::Client, base: &str) {
     let enabled_for_stream = client
         .put(format!("{base}/api/jobs/api-created"))
         .header("Runtime-Id", "secret")
@@ -299,6 +268,16 @@ async fn test_web_job_and_script_management() {
     let live_output = live_output.text().await.unwrap();
     assert!(live_output.contains("stream_marker"));
     assert!(live_output.contains("event: complete"));
+}
+
+async fn delete_script_and_job(
+    client: &reqwest::Client,
+    base: &str,
+    script_dir: &Path,
+    db_path: &Path,
+) {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     assert_eq!(
         fs::metadata(script_dir.join("hello.sh"))
             .unwrap()
@@ -340,31 +319,20 @@ async fn test_web_job_and_script_management() {
         .json::<Vec<serde_json::Value>>()
         .await
         .unwrap();
-    assert!(jobs_after_delete.is_empty());
+    assert_eq!(jobs_after_delete, Vec::<serde_json::Value>::new());
     let db = flashcron::db::DatabaseManager::init(db_path.to_str().unwrap())
         .await
         .unwrap();
     assert!(db.list_jobs().await.unwrap().is_empty());
     assert!(db.list("api-created", 50).await.unwrap().is_empty());
-
-    let stop = flashcron::ipc::send_request_with_config(&config_path, &IpcRequest::Stop)
-        .await
-        .unwrap();
-    assert!(matches!(stop, IpcResponse::Stopped));
-    for _ in 0..50 {
-        if child.0.try_wait().unwrap().is_some() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("daemon did not stop after test");
 }
 
 #[cfg(feature = "web")]
 #[tokio::test]
 async fn manual_output_stream_reconnects_after_queued_execution_starts() {
-    let _ipc_guard = super::lock_ipc_tests();
     use std::time::Duration;
+
+    let _ipc_guard = super::IPC_TEST_LOCK.lock().await;
 
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let (config_path, _, port) = write_test_web_config(&temp, None, Some(1));
@@ -452,9 +420,10 @@ async fn manual_output_stream_reconnects_after_queued_execution_starts() {
 #[cfg(feature = "web")]
 #[tokio::test]
 async fn settings_api_persists_and_activates_failure_hook() {
-    let _ipc_guard = super::lock_ipc_tests();
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
+
+    let _ipc_guard = super::IPC_TEST_LOCK.lock().await;
 
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let (config_path, _, port) = write_test_web_config(&temp, None, None);
@@ -523,9 +492,10 @@ async fn settings_api_persists_and_activates_failure_hook() {
 #[cfg(feature = "web")]
 #[tokio::test]
 async fn clearing_settings_api_hook_removes_persistence_and_disables_it() {
-    let _ipc_guard = super::lock_ipc_tests();
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
+
+    let _ipc_guard = super::IPC_TEST_LOCK.lock().await;
 
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let hook_path = temp.path().join("hook.sh");
@@ -659,9 +629,9 @@ fn assert_token_order(text: &str, tokens: &[&str]) {
     for token in tokens {
         let index = text
             .find(token)
-            .unwrap_or_else(|| panic!("missing token {}", token));
+            .unwrap_or_else(|| panic!("missing token {token}"));
         if let Some(last_index) = last_index {
-            assert!(index > last_index, "token {} is out of order", token);
+            assert!(index > last_index, "token {token} is out of order");
         }
         last_index = Some(index);
     }
@@ -670,10 +640,11 @@ fn assert_token_order(text: &str, tokens: &[&str]) {
 #[cfg(feature = "web")]
 #[tokio::test]
 async fn test_history_output_matches_logged_output_order() {
-    let _ipc_guard = super::lock_ipc_tests();
     use flashcron::ipc::{IpcRequest, IpcResponse};
     use std::fs;
     use std::process::Stdio;
+
+    let _ipc_guard = super::IPC_TEST_LOCK.lock().await;
 
     let temp_dir = tempfile::tempdir_in("/tmp").unwrap();
     let config_path = temp_dir.path().join("flashcron.toml");
@@ -733,7 +704,7 @@ async fn test_history_output_matches_logged_output_order() {
                 .await
                 .id
         }
-        other => panic!("unexpected trigger response: {:?}", other),
+        other => panic!("unexpected trigger response: {other:?}"),
     };
 
     let execution = wait_for_history_entry(&config_path, execution_id).await;
@@ -761,10 +732,11 @@ async fn test_history_output_matches_logged_output_order() {
 #[cfg(feature = "web")]
 #[tokio::test]
 async fn test_history_is_not_persisted_when_max_history_size_is_zero() {
-    let _ipc_guard = super::lock_ipc_tests();
     use flashcron::ipc::{IpcRequest, IpcResponse};
     use std::fs;
     use std::process::Stdio;
+
+    let _ipc_guard = super::IPC_TEST_LOCK.lock().await;
 
     let temp_dir = tempfile::tempdir_in("/tmp").unwrap();
     let config_path = temp_dir.path().join("flashcron.toml");
@@ -819,7 +791,7 @@ async fn test_history_is_not_persisted_when_max_history_size_is_zero() {
 
     let execution_id = match trigger {
         IpcResponse::Triggered { execution_id } => execution_id,
-        other => panic!("unexpected trigger response: {:?}", other),
+        other => panic!("unexpected trigger response: {other:?}"),
     };
 
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;

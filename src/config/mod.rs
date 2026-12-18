@@ -1,4 +1,4 @@
-//! Configuration module for FlashCron
+//! Configuration module for `FlashCron`
 
 mod job;
 mod settings;
@@ -9,7 +9,36 @@ pub use settings::*;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+struct FileDefaults {
+    sql_file: Option<PathBuf>,
+    #[cfg(feature = "web")]
+    script_dir: Option<PathBuf>,
+}
+
+impl FileDefaults {
+    fn for_missing_keys(value: &toml::Value, path: &Path) -> Self {
+        let settings = value.get("settings").and_then(toml::Value::as_table);
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        let missing = |key: &str| settings.is_none_or(|table| !table.contains_key(key));
+        Self {
+            sql_file: missing("sql_file").then(|| base.join(DEFAULT_SQL_FILE)),
+            #[cfg(feature = "web")]
+            script_dir: missing("script_dir").then(|| base.join(DEFAULT_SCRIPT_DIR)),
+        }
+    }
+
+    fn apply(self, settings: &mut Settings) {
+        if let Some(path) = self.sql_file {
+            settings.sql_file = path.display().to_string();
+        }
+        #[cfg(feature = "web")]
+        if let Some(path) = self.script_dir {
+            settings.script_dir = path;
+        }
+    }
+}
 
 /// Main configuration structure
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -24,26 +53,97 @@ pub struct Config {
     pub jobs: HashMap<String, Job>,
 }
 
-impl Config {
-    /// Load configuration from a TOML file
-    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let content = std::fs::read_to_string(path).map_err(|e| Error::ConfigRead {
-            path: path.to_path_buf(),
-            source: e,
-        })?;
+enum Warning {
+    #[cfg(feature = "web")]
+    IgnoredJobs(usize),
+    #[cfg(feature = "web")]
+    HistoryLimit {
+        per_job: usize,
+        total: usize,
+    },
+    GlobalDirectory(PathBuf),
+    JobDirectory {
+        name: String,
+        path: PathBuf,
+    },
+}
 
-        let value: toml::Value = toml::from_str(&content).map_err(|e| Error::ConfigParse {
-            path: path.to_path_buf(),
-            source: Box::new(e),
-        })?;
-        let mut config = Self::from_value(value.clone(), path)?;
-        config.apply_file_defaults_from_value(&value, path);
+impl Warning {
+    fn emit(self) {
+        match self {
+            #[cfg(feature = "web")]
+            Self::IgnoredJobs(count) => {
+                log::warn!(status = "toml jobs ignored in web mode", count = count; "");
+            }
+            #[cfg(feature = "web")]
+            Self::HistoryLimit { per_job, total } => log::warn!(
+                status = "history size mismatch", job_history_size = per_job, max_history_size = total; ""
+            ),
+            Self::GlobalDirectory(path) => log::warn!(
+                status = "global working directory does not exist", working_dir = &*path.display().to_string(); ""
+            ),
+            Self::JobDirectory { name, path } => log::warn!(
+                job_name = name.as_str(), status = "working directory does not exist", working_dir = &*path.display().to_string(); ""
+            ),
+        }
+    }
+}
+
+fn read_toml(path: &Path) -> Result<toml::Value> {
+    let content = std::fs::read_to_string(path).map_err(|source| Error::ConfigRead {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    parse_toml(&content, path)
+}
+
+fn parse_toml(content: &str, path: &Path) -> Result<toml::Value> {
+    toml::from_str(content).map_err(|e| Error::ConfigParse {
+        path: path.to_path_buf(),
+        source: Box::new(e),
+    })
+}
+
+impl Config {
+    /// Load once before the CLI has configured logging. The command decides when
+    /// to emit diagnostics, including those preceding a validation error.
+    #[doc(hidden)]
+    pub fn load_for_cli(path: &Path) -> (Result<Self>, impl FnOnce()) {
+        let mut warnings = Vec::new();
+        #[cfg(feature = "web")]
+        let loaded = Self::load_settings(path, &mut |warning| warnings.push(warning));
+        #[cfg(not(feature = "web"))]
+        let loaded = Self::load_file(path, &mut |warning| warnings.push(warning));
+        (loaded, move || warnings.into_iter().for_each(Warning::emit))
+    }
+
+    /// Load configuration from a TOML file.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be read, parsed, or validated.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        Self::load_file(path.as_ref(), &mut Warning::emit)
+    }
+
+    fn load_file(path: &Path, warn: &mut dyn FnMut(Warning)) -> Result<Self> {
+        let value = read_toml(path)?;
+        let defaults = FileDefaults::for_missing_keys(&value, path);
+        let mut config = Self::from_value(value, path, warn)?;
+        defaults.apply(&mut config.settings);
         Ok(config)
     }
 
     #[cfg(feature = "web")]
+    /// Load only global settings for a database-backed deployment.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be read or its settings cannot be parsed.
     pub fn from_file_settings(path: impl AsRef<Path>) -> Result<Self> {
+        Self::load_settings(path.as_ref(), &mut Warning::emit)
+    }
+
+    #[cfg(feature = "web")]
+    fn load_settings(path: &Path, warn: &mut dyn FnMut(Warning)) -> Result<Self> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct WebConfig {
@@ -51,24 +151,17 @@ impl Config {
             settings: Settings,
         }
 
-        let path = path.as_ref();
-        let content = std::fs::read_to_string(path).map_err(|e| Error::ConfigRead {
-            path: path.to_path_buf(),
-            source: e,
-        })?;
-        let mut value: toml::Value = toml::from_str(&content).map_err(|e| Error::ConfigParse {
-            path: path.to_path_buf(),
-            source: Box::new(e),
-        })?;
+        let mut value = read_toml(path)?;
         let ignored_jobs = value
             .as_table_mut()
             .and_then(|table| table.remove("jobs"))
             .and_then(|jobs| jobs.as_table().map(toml::map::Map::len))
             .unwrap_or_default();
         if ignored_jobs > 0 {
-            log::warn!(status = "toml jobs ignored in web mode", count = ignored_jobs; "");
+            warn(Warning::IgnoredJobs(ignored_jobs));
         }
-        let parsed: WebConfig = value.clone().try_into().map_err(|e| Error::ConfigParse {
+        let defaults = FileDefaults::for_missing_keys(&value, path);
+        let parsed: WebConfig = value.try_into().map_err(|e| Error::ConfigParse {
             path: path.to_path_buf(),
             source: Box::new(e),
         })?;
@@ -76,69 +169,55 @@ impl Config {
             settings: parsed.settings,
             jobs: HashMap::new(),
         };
-        config.apply_file_defaults_from_value(&value, path);
-        config.validate()?;
+        defaults.apply(&mut config.settings);
+        config.validate_with(warn)?;
         Ok(config)
     }
 
-    /// Parse configuration from a TOML string
+    /// Parse configuration from a TOML string.
+    ///
+    /// # Errors
+    /// Returns an error if TOML parsing or job validation fails.
     pub fn from_str(content: &str, path: impl AsRef<Path>) -> Result<Self> {
-        let value: toml::Value = toml::from_str(content).map_err(|e| Error::ConfigParse {
-            path: path.as_ref().to_path_buf(),
-            source: Box::new(e),
-        })?;
-
-        Self::from_value(value, path)
+        let path = path.as_ref();
+        Self::from_value(parse_toml(content, path)?, path, &mut Warning::emit)
     }
 
-    fn from_value(value: toml::Value, path: impl AsRef<Path>) -> Result<Self> {
-        let mut config: Config = value.try_into().map_err(|e| Error::ConfigParse {
-            path: path.as_ref().to_path_buf(),
+    fn from_value(value: toml::Value, path: &Path, warn: &mut dyn FnMut(Warning)) -> Result<Self> {
+        let mut config: Self = value.try_into().map_err(|e| Error::ConfigParse {
+            path: path.to_path_buf(),
             source: Box::new(e),
         })?;
-
         config.compile_schedules()?;
-        config.validate()?;
+        config.validate_with(warn)?;
         Ok(config)
     }
 
-    fn apply_file_defaults_from_value(&mut self, value: &toml::Value, path: &Path) {
-        let settings = value.get("settings").and_then(toml::Value::as_table);
-        let base = path.parent().unwrap_or_else(|| Path::new("."));
-
-        if settings.is_none_or(|settings| !settings.contains_key("sql_file")) {
-            self.settings.sql_file = base.join(DEFAULT_SQL_FILE).display().to_string();
-        }
-
-        #[cfg(feature = "web")]
-        if settings.is_none_or(|settings| !settings.contains_key("script_dir")) {
-            self.settings.script_dir = base.join(DEFAULT_SCRIPT_DIR);
-        }
+    /// Validate the configuration.
+    ///
+    /// # Errors
+    /// Returns an error if a job definition is invalid.
+    pub fn validate(&self) -> Result<()> {
+        self.validate_with(&mut Warning::emit)
     }
 
-    /// Validate the configuration
-    pub fn validate(&self) -> Result<()> {
-        self.settings.validate()?;
-
+    fn validate_with(&self, warn: &mut dyn FnMut(Warning)) -> Result<()> {
+        self.settings.warn_missing_directory(warn);
         #[cfg(feature = "web")]
-        {
-            if self.settings.job_history_size > self.settings.max_history_size {
-                log::warn!(
-                    status = "history size mismatch",
-                    job_history_size = self.settings.job_history_size,
-                    max_history_size = self.settings.max_history_size;
-                    ""
-                );
-            }
+        if self.settings.job_history_size > self.settings.max_history_size {
+            warn(Warning::HistoryLimit {
+                per_job: self.settings.job_history_size,
+                total: self.settings.max_history_size,
+            });
         }
-
         for (name, job) in &self.jobs {
-            job.validate(name)?;
+            job.validate_with(name, warn)?;
         }
         Ok(())
     }
 
     /// Get a job by name
+    #[must_use]
     pub fn get_job(&self, name: &str) -> Option<&Job> {
         self.jobs.get(name)
     }
@@ -159,6 +238,7 @@ impl Config {
     }
 
     /// Create default configuration
+    #[must_use]
     pub fn default_config() -> String {
         format!(
             r#"# FlashCron Configuration File
@@ -333,7 +413,7 @@ mod tests {
         let default = Config::default_config();
         let result = Config::from_str(&default, "default.toml");
         if let Err(e) = &result {
-            eprintln!("Config error: {:?}", e);
+            eprintln!("Config error: {e:?}");
         }
         assert!(result.is_ok(), "Config failed: {:?}", result.err());
     }

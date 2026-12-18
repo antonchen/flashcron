@@ -44,6 +44,7 @@ pub struct ScheduledJob {
 
 impl ScheduledJob {
     /// Create a new scheduled job info
+    #[must_use]
     pub fn new(name: String, schedule: String, enabled: bool) -> Self {
         Self {
             name,
@@ -60,11 +61,13 @@ impl ScheduledJob {
     }
 
     /// Update with next run time
+    #[must_use]
     pub fn with_next_run(mut self, next: Option<DateTime<Utc>>) -> Self {
         self.next_run = next;
         self
     }
 
+    #[must_use]
     pub fn is_in_flight(&self) -> bool {
         !matches!(self.run_state, JobRunState::Idle)
     }
@@ -131,6 +134,7 @@ pub struct SchedulerState {
 
 impl SchedulerState {
     /// Create a new scheduler state
+    #[must_use]
     pub fn new() -> Self {
         Self {
             started_at: Utc::now(),
@@ -163,20 +167,22 @@ impl SchedulerState {
     }
 
     /// Get a job by name
+    #[must_use]
     pub fn get_job(&self, name: &str) -> Option<&ScheduledJob> {
         self.jobs.get(name)
     }
 
     /// Get a mutable reference to a job
+    #[must_use]
     pub fn get_job_mut(&mut self, name: &str) -> Option<&mut ScheduledJob> {
         self.jobs.get_mut(name)
     }
 
+    #[must_use]
     pub fn can_accept_trigger(&self, job_name: &str) -> bool {
         self.jobs
             .get(job_name)
-            .map(|job| !job.is_in_flight())
-            .unwrap_or(false)
+            .is_some_and(|job| !job.is_in_flight())
     }
 
     pub fn record_job_queued(&mut self, job_name: &str, execution_id: Uuid) {

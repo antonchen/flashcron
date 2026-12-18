@@ -1,4 +1,4 @@
-//! Integration tests for FlashCron
+//! Integration tests for `FlashCron`
 
 #[cfg(feature = "web")]
 use super::seed_web_job;
@@ -174,24 +174,23 @@ async fn test_concurrent_execution() {
 
         [jobs.job1]
         schedule = "* * * * *"
-        command = "{}"
+        command = "{cmd}"
 
         [jobs.job2]
         schedule = "* * * * *"
-        command = "{}"
+        command = "{cmd}"
 
         [jobs.job3]
         schedule = "* * * * *"
-        command = "{}"
-    "#,
-        cmd, cmd, cmd
+        command = "{cmd}"
+    "#
     );
 
     let config = Config::from_str(&config_str, "test.toml").unwrap();
 
     // Execute all jobs concurrently
     let mut handles = Vec::new();
-    for (name, job) in config.jobs.iter() {
+    for (name, job) in &config.jobs {
         let exec = JobExecutor::default();
         let job = job.clone();
         let name = name.clone();
@@ -218,9 +217,8 @@ async fn test_working_directory() {
         [jobs.pwd_test]
         schedule = "* * * * *"
         command = "pwd"
-        working_dir = "{}"
-    "#,
-        temp_dir_str
+        working_dir = "{temp_dir_str}"
+    "#
     );
 
     let config = Config::from_str(&config_str, "test.toml").unwrap();
@@ -232,7 +230,7 @@ async fn test_working_directory() {
     let result = result.unwrap();
     assert_eq!(result.exit_code, 0);
     // Output should contain temp directory path
-    assert!(!result.output.is_empty());
+    assert_ne!(result.output, "");
 }
 
 /// Test global working directory from settings
@@ -244,13 +242,12 @@ async fn test_global_working_directory() {
     let config_str = format!(
         r#"
         [settings]
-        working_dir = "{}"
+        working_dir = "{temp_dir_str}"
 
         [jobs.pwd_test]
         schedule = "* * * * *"
         command = "pwd"
-    "#,
-        temp_dir_str
+    "#
     );
 
     let config = Config::from_str(&config_str, "test.toml").unwrap();
@@ -437,26 +434,26 @@ fn test_cron_expressions() {
         let config_str = format!(
             r#"
             [jobs.test]
-            schedule = "{}"
+            schedule = "{expr}"
             command = "echo test"
-        "#,
-            expr
+        "#
         );
 
         let result = Config::from_str(&config_str, "test.toml");
-        assert!(result.is_ok(), "Expression '{}' should be valid", expr);
+        assert!(result.is_ok(), "Expression '{expr}' should be valid");
     }
 }
 
 #[test]
 fn test_foreground_ipc_lifecycle() {
-    #[cfg(feature = "web")]
-    let _ipc_guard = super::lock_ipc_tests();
     use flashcron::ipc::{IpcRequest, IpcResponse};
     use std::fs;
     use std::process::Stdio;
     use std::thread;
     use std::time::Duration;
+
+    #[cfg(feature = "web")]
+    let _ipc_guard = super::IPC_TEST_LOCK.blocking_lock();
 
     let temp_dir = tempfile::tempdir_in("/tmp").unwrap();
     let config_path = temp_dir.path().join("flashcron.toml");
@@ -469,14 +466,12 @@ fn test_foreground_ipc_lifecycle() {
     fs::write(
         &config_path,
         format!(
-            r#"
+            r"
         [settings]
         max_concurrent_jobs = 1
-        sql_file = {:?}
+        sql_file = {db_path:?}
         {job_config}
-    "#,
-            db_path,
-            job_config = job_config,
+    ",
         ),
     )
     .unwrap();
@@ -500,18 +495,7 @@ fn test_foreground_ipc_lifecycle() {
         .unwrap();
 
     runtime.block_on(async {
-        let mut ready = false;
-        for _ in 0..50 {
-            match flashcron::ipc::send_request_with_config(&config_path, &IpcRequest::Status).await
-            {
-                Ok(IpcResponse::Status(_)) => {
-                    ready = true;
-                    break;
-                }
-                _ => tokio::time::sleep(Duration::from_millis(100)).await,
-            }
-        }
-        assert!(ready, "daemon did not become ready");
+        super::wait_for_daemon_ready(&config_path).await;
 
         let mut restore_ready = false;
         for _ in 0..50 {
@@ -539,7 +523,7 @@ fn test_foreground_ipc_lifecycle() {
             IpcResponse::Status(payload) => {
                 assert!(payload.state.is_running);
             }
-            other => panic!("unexpected status response: {:?}", other),
+            other => panic!("unexpected status response: {other:?}"),
         }
 
         let trigger = flashcron::ipc::send_request_with_config(
